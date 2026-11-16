@@ -2,10 +2,10 @@
 #include <WiFi.h> //Bibli pour donner a esp32 la connexion Wifi et le transport TCP utilisé entre publisher  et broker
 #include <PubSubClient.h> // Bibli pour MQQT protocol, crée le client MQTT au dessus de la connexion TCP
 
-const char *wifiSsid = "NOM_DU_WIFI"; // Propre à chacun
-const char *wifiPassword = "MOT_DE_PASSE_WIFI"; // Propre à chacun
+const char *wifiSsid = "WiFi-2.4-2F7D"; // Propre à chacun
+const char *wifiPassword = "20AE42B852"; // Propre à chacun
 //réseau Wi-Fi et mdp auquel ESP32 doit se connecter
-const char *brokerIp = "192.168.1.50";  // Voir l'IP local du wifi dans les réglages Propre à chacun
+const char *brokerIp = "192.168.1.31";  // Voir l'IP local du wifi dans les réglages Propre à chacun
 
 
 DHT11 dht11(26); //Pin GPIO des données du DHT11
@@ -16,6 +16,8 @@ unsigned long lastMqttAttempt = 0; // temps de la dernière tentative de connexi
 unsigned long lastReading = 0; //temps de la dernière tentative de lecture DHT11
 // Mémorisent les instants distincts. 
 
+
+//Code initial pour setup le tout. On met les esp32 en mode wifi, on lance la connexion.
 void setup() {
   Serial.begin(9600);
 
@@ -30,7 +32,7 @@ void setup() {
 void loop() {
   // Tant que le Wi-Fi n'est pas connecté, on ne peut pas joindre Mosquitto.
   if (WiFi.status() != WL_CONNECTED) {
-    return;  // Termine ce passage de loop(). Arduino la rappellera ensuite.
+    return;  // Termine ce passage de loop(). On va donc boucler ici encore et encore jusqu'à ce qu'on soit connecté 
   }
 
   // Temps écoulé depuis le démarrage de l'ESP32, en millisecondes.
@@ -61,14 +63,15 @@ void loop() {
 
   // Quand MQTT est connecté, il faudra appeler mqtt.loop()
   // pour entretenir la connexion et traiter le trafic MQTT.
-}
+
 
   // Entretient la communication MQTT.
   // Cette fonction traite le trafic MQTT et les paquets de maintien de connexion.
+  //C'est nécessaire, sinon la connexion va se couper.
   mqtt.loop();
 
   // Vérifie si cinq secondes se sont écoulées depuis la dernière lecture.
-  // Si moins de cinq secondes sont passées, on termine ce passage de loop().
+  // Si moins de cinq secondes sont passées, on ne continue pas, on refait la boucle --> On s'assure donc d'avoir un délais d'au moins 5 secondes
   // mqtt.loop() aura quand même été exécuté juste avant.
   if (now - lastReading < 5000) {
     return;
@@ -86,7 +89,23 @@ void loop() {
   // La fonction remplit les deux variables et renvoie un code de résultat.
   const int result = dht11.readTemperatureHumidity(temperature, humidity);
 
-  // Si le code n'est pas 0, la lecture a échoué.
+//  int DHT11::readTemperatureHumidity(int &temperature, int &humidity)
+//{
+//  byte data[5];
+//  int error = readRawData(data);
+//  if (error != 0)
+// {
+//    return error;
+//  }
+//  humidity = data[0];
+//  temperature = data[2];
+//  return 0; // Indicate success
+//}
+
+//--> C'est la déf officielle de la fonction readTemperatureHumidity. On voit que ça retourne 0 si il n'y a pas d'erreur, 
+//D'où le fait qu'on vérifie result avant de continuer.
+
+
   if (result != 0) {
     // Affiche une explication de l'erreur dans le moniteur série.
     Serial.println(DHT11::getErrorString(result));
@@ -101,7 +120,7 @@ void loop() {
   Serial.printf("DHT11 : %d C, %d %%\n", temperature, humidity);
 
   // Convertit les nombres en texte, car le payload MQTT est envoyé comme texte.
-  const String temperatureText(temperature);
+  const String temperatureText(temperature); 
   const String humidityText(humidity);
 
   // Publie la température.
