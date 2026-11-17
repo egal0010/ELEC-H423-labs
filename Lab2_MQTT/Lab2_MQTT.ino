@@ -2,10 +2,10 @@
 #include <WiFi.h> //Bibli pour donner a esp32 la connexion Wifi et le transport TCP utilisé entre publisher  et broker
 #include <PubSubClient.h> // Bibli pour MQQT protocol, crée le client MQTT au dessus de la connexion TCP
 
-const char *wifiSsid = "WiFi-2.4-2F7D"; // Propre à chacun
-const char *wifiPassword = "20AE42B852"; // Propre à chacun
+const char *wifiSsid = "WiFi"; // Propre à chacun
+const char *wifiPassword = "MOT-DE-PASSE"; // Propre à chacun
 //réseau Wi-Fi et mdp auquel ESP32 doit se connecter
-const char *brokerIp = "192.168.1.31";  // Voir l'IP local du wifi dans les réglages Propre à chacun
+const char *brokerIp = "192.168.111.111";  // Voir l'IP local du wifi dans les réglages Propre à chacun
 
 
 DHT11 dht11(26); //Pin GPIO des données du DHT11
