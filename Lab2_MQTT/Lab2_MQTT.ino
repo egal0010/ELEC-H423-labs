@@ -2,30 +2,70 @@
 #include <WiFi.h> //Bibli pour donner a esp32 la connexion Wifi et le transport TCP utilisé entre publisher  et broker
 #include <PubSubClient.h> // Bibli pour MQQT protocol, crée le client MQTT au dessus de la connexion TCP
 
-const char *wifiSsid = "WiFi"; // Propre à chacun
-const char *wifiPassword = "MOT-DE-PASSE"; // Propre à chacun
+const char *wifiSsid = "WIFI"; // Propre à chacun
+const char *wifiPassword = "PASSWORD"; // Propre à chacun
 //réseau Wi-Fi et mdp auquel ESP32 doit se connecter
-const char *brokerIp = "192.168.111.111";  // Voir l'IP local du wifi dans les réglages Propre à chacun
+const char *brokerIp = "IP";  // Voir l'IP local du wifi dans les réglages Propre à chacun
 
 
 DHT11 dht11(26); //Pin GPIO des données du DHT11
+
 WiFiClient wifiClient; // Client TCP créé pour transporter données entre ESP et Mosquitto
-PubSubClient mqtt(wifiClient); // Client MQTT créé et donne wifiClient comme transport
+PubSubClient mqtt(wifiClient); // Client MQTT créé et donne wifiClient comme transport --> On va manipuler cet objet mqtt tout le long de ce code. Il est associé à l'esp32 A/B
 
 unsigned long lastMqttAttempt = 0; // temps de la dernière tentative de connexion MQTT
 unsigned long lastReading = 0; //temps de la dernière tentative de lecture DHT11
 // Mémorisent les instants distincts. 
 
 
+//On met les topics dans des strings qu'on pointe
+const char* MQTT_CLIENT_ID = "esp32-a";
+const char* TEMP_TOPIC = "esp32/esp32-a/temperature";
+const char* HUM_TOPIC = "esp32/esp32-a/humidity";
+
+
+///Ajout supplémentaire 
+//L'ajout est le suivant : Quand on appuye sur le bouton de A, la led de B s'allume, et vis versa
+//On fait ça en créant deux topics : esp32/esp32-a/led, pour contrôler la led de A apd B, et vis versa
+
+// Paramètres pour chacun des esp32 : 
+//  esp32-a: "esp32-a", "esp32/esp32-a/led"
+// esp32-b: "esp32-b", "esp32/esp32-b/led"
+const char* LED_TOPIC = "esp32/esp32-a/led";                 // Topic auquel A s'abonne
+const char* BUTTON_TARGET_TOPIC = "esp32/esp32-b/led";       // Le bouton de A commande B
+
+
+const int buttonPin = 27;
+const int ledPin=33;
+
+int lastRawButtonState = LOW;
+int stableButtonState = LOW;
+unsigned long lastDebounceTime = 0;
+const unsigned long debounceDelay = 20;
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  if (length == 0) return;
+
+  if (strcmp(topic, LED_TOPIC) == 0) {
+    digitalWrite(ledPin, payload[0] == '1' ? HIGH : LOW);
+  }
+}
+
+
+
 //Code initial pour setup le tout. On met les esp32 en mode wifi, on lance la connexion.
 void setup() {
   Serial.begin(9600);
+
+  pinMode(ledPin, OUTPUT);
+  pinMode(buttonPin, INPUT_PULLDOWN);
 
   WiFi.mode(WIFI_STA); // Place ESP32 en mode station pour rejoindre le réseau WiFi
   WiFi.setAutoReconnect(true); // Reconnexion automatique si bug wifi
   WiFi.begin(wifiSsid, wifiPassword); // Lance la connexion
 
   mqtt.setServer(brokerIp, 1883); //enregistrement adresse et port broker dans le client MQTT
+  mqtt.setCallback(callback); //La fonction setCallback continent callback, qui est une fonction qui dit quoi faire quand on reçoit un message
   Serial.println("Connexion au Wi-Fi...");
 }
 
@@ -47,8 +87,9 @@ void loop() {
       lastMqttAttempt = now;
 
       // Demander au broker une connexion MQTT avec l'identifiant "esp32-a".
-      if (mqtt.connect("esp32-a")) {
+      if (mqtt.connect(MQTT_CLIENT_ID)) {
         Serial.println("Connecte au broker MQTT");
+        mqtt.subscribe(LED_TOPIC); //On s'abonne aussi au topic LED pour controler les leds
       } else {
         // Si la connexion échoue, afficher le code d'état de PubSubClient.
         Serial.print("Echec MQTT, code ");
@@ -69,6 +110,23 @@ void loop() {
   // Cette fonction traite le trafic MQTT et les paquets de maintien de connexion.
   //C'est nécessaire, sinon la connexion va se couper.
   mqtt.loop();
+
+
+//Ici on écrit sur le topic la valeur de notre bouton
+int rawButtonState = digitalRead(buttonPin);
+
+if (rawButtonState != lastRawButtonState) {
+  lastDebounceTime = millis();
+  lastRawButtonState = rawButtonState;
+}
+
+if (millis() - lastDebounceTime > debounceDelay &&
+    rawButtonState != stableButtonState) {
+  stableButtonState = rawButtonState;
+
+  const char* message = (stableButtonState == HIGH) ? "1" : "0";
+  mqtt.publish(BUTTON_TARGET_TOPIC, message);
+}
 
   // Vérifie si cinq secondes se sont écoulées depuis la dernière lecture.
   // Si moins de cinq secondes sont passées, on ne continue pas, on refait la boucle --> On s'assure donc d'avoir un délais d'au moins 5 secondes
@@ -127,11 +185,11 @@ void loop() {
   // Le premier argument est le topic, le second est le contenu du message.
   // c_str() fournit le texte dans le format attendu par publish().
   const bool temperatureSent =
-      mqtt.publish("esp32/esp32-a/temperature", temperatureText.c_str());
+      mqtt.publish(TEMP_TOPIC, temperatureText.c_str());
 
   // Publie l'humidité sur un topic distinct.
   const bool humiditySent =
-      mqtt.publish("esp32/esp32-a/humidity", humidityText.c_str());
+      mqtt.publish(HUM_TOPIC, humidityText.c_str());
 
   // Vérifie si au moins une des deux publications a échoué côté client.
   if (!temperatureSent || !humiditySent) {
