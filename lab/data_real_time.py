@@ -1,4 +1,3 @@
-
 import paho.mqtt.client as mqtt
 import time
 import matplotlib.pyplot as plt
@@ -8,10 +7,10 @@ from queue import Queue
 MQTT_BROKER = "localhost"
 MQTT_TOPIC_TEMP = "esp32/esp32-b/temperature"
 
-# Queue to transfer measurements from MQTT to matplotlib
+# File d'attente pour transférer les mesures de MQTT vers matplotlib
 data_queue = Queue()
 
-# Starting time
+# Instant de démarrage
 start_time = time.monotonic()
 
 # ---------- PLOT ----------
@@ -49,7 +48,7 @@ def on_message(client, userdata, msg):
         temperature = float(msg.payload.decode("utf-8"))
         elapsed_time = time.monotonic() - start_time
 
-        # Send the measurement to the main thread
+        # Transfert de la mesure vers le thread principal
         data_queue.put((elapsed_time, temperature))
 
     except ValueError:
@@ -74,7 +73,7 @@ WINDOW_SIZE = 40
 try:
     while plt.fignum_exists(figure.number):
 
-        # Retrieve new MQTT messages, we write new data if there is new data.
+        # Récupération des nouveaux messages MQTT disponibles
         while not data_queue.empty():
             elapsed_time, temperature = data_queue.get()
 
@@ -85,17 +84,17 @@ try:
 
         current_time = time.monotonic() - start_time
 
-        # Sliding time window
+        # Calcul des bornes de la fenêtre temporelle glissante
         window_start = max(0, current_time - WINDOW_SIZE)
         window_end = window_start + WINDOW_SIZE
 
         if y_data:
-            # Keep the last measurement visible until the next one
+            # Maintien de la dernière mesure jusqu'à la réception de la suivante
             x_plot = x_data + [current_time]
             y_plot = y_data + [y_data[-1]]
 
-            # Keep only the points relevant to the window,
-            # including the last measurement before its start
+            # Conservation des points pertinents pour la fenêtre,
+            # y compris la dernière mesure précédant son début
             first_visible = 0
             while (first_visible + 1 < len(x_plot)
                    and x_plot[first_visible + 1] <= window_start):
