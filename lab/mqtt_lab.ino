@@ -1,56 +1,351 @@
 #include <DHT11.h>
-#include <WiFi.h> 
-#include <PubSubClient.h> 
+#include <Preferences.h>
+#include <PubSubClient.h>
+#include <WiFi.h>
+#include <mbedtls/aes.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/md.h>
 
-// Paramètres de connexion au réseau Wi-Fi et au broker MQTT
+// ---------- Wi-Fi / MQTT ----------
 const char *wifiSsid = "PROPRE A CHACUN";
 const char *wifiPassword = "PROPRE A CHACUN";
 const char *brokerIp = "PROPRE A CHACUN";
 
+#define PRINT_KEYS_ON_BOOT 0
 
-DHT11 dht11(26); 
+// ---------- Hardware ----------
+DHT11 dht11(26);
+const int buttonPin = 27;
+const int ledPin = 33;
 
-WiFiClient wifiClient; // Client TCP créé pour transporter les données entre ESP32 et Mosquitto
-PubSubClient mqtt(wifiClient); // Client MQTT utilisant wifiClient comme couche de transport
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
+Preferences prefs;
 
+// ---------- Identity & topics (built in setup from the MAC address) ----------
+char deviceId[16];
+char tempTopic[48];
+char humTopic[48];
+char buttonTopic[48];
+char ledTopic[48];
+
+// ---------- Crypto constants ----------
+const char *PROVISION_AES_B64 = "sNfFJNSBZfTA5TRbypU2tQ==";
+const char *PROVISION_HMAC_B64 = "E7qDgMDs61EQ+Yj10E8RB+dCzYUzKprfsoGIKbb/kDw=";
+
+const size_t AES_KEY_SIZE = 16;
+const size_t HMAC_KEY_SIZE = 32;
+const size_t IV_SIZE = 16;
+const size_t BLOCK_SIZE = 16;
+const size_t TAG_SIZE = 32;
+
+const size_t MAX_PLAINTEXT = 47;
+const size_t MAX_CIPHERTEXT = 48;
+const size_t MSG_BUF_SIZE = 256;
+const size_t SIGNED_BUF_SIZE = 320;
+
+const char *DIR_TX = "device-to-server";
+const char *DIR_RX = "server-to-device";
+
+uint8_t AES_KEY[AES_KEY_SIZE];
+uint8_t HMAC_KEY[HMAC_KEY_SIZE];
+
+// RX : messages reçus ; TX : messages envoyés
+const uint32_t TX_RESERVE_BLOCK = 100;
+uint32_t txCounter = 0;
+uint32_t txReserved = 0;
+uint32_t rxCounter = 0;
+
+// ---------- Timing / button ----------
 unsigned long lastMqttAttempt = 0;
 unsigned long lastReading = 0;
 
-//---------------------------------------------------------------------------------
-// Si on veut flasher ce code à l'esp32-b, il faut remplacer a par b et b par a /!\
-//---------------------------------------------------------------------------------
-
-// Identifiant du client MQTT et topics de publication des mesures
-const char* MQTT_CLIENT_ID = "esp32-a";
-const char* TEMP_TOPIC = "esp32/esp32-a/temperature";
-const char* HUM_TOPIC = "esp32/esp32-a/humidity";
-
-
-// Communication entre les deux ESP32 via MQTT :
-// le bouton de A contrôle la LED de B, et vice versa.
-const char* LED_TOPIC = "esp32/esp32-a/led";            // Topic auquel A s'abonne
-const char* BUTTON_TARGET_TOPIC = "esp32/esp32-b/led";  // Le bouton de A commande B
-
-
-const int buttonPin = 27;
-const int ledPin=33;
-
-// Paramètres de l'anti-rebond du bouton
 int lastRawButtonState = LOW;
 int stableButtonState = LOW;
 unsigned long lastDebounceTime = 0;
 const unsigned long debounceDelay = 20;
 
-
-// Fonction se lançant lorsqu'on reçoit un nouveau message
-void callback(char* topic, byte* payload, unsigned int length) {
-  if (length == 0) return;
-
-  if (strcmp(topic, LED_TOPIC) == 0) {
-    digitalWrite(ledPin, payload[0] == '1' ? HIGH : LOW);
+bool b64Encode(const uint8_t *in, size_t inLen, char *out, size_t outSize) {
+  if (outSize == 0) return false;
+  size_t olen = 0;
+  if (mbedtls_base64_encode((unsigned char *)out, outSize - 1, &olen, in, inLen) != 0) {
+    return false;
   }
+  out[olen] = '\0';
+  return true;
 }
 
+bool b64Decode(const char *in, uint8_t *out, size_t outSize, size_t &outLen) {
+  size_t olen = 0;
+  if (mbedtls_base64_decode(out, outSize, &olen, (const unsigned char *)in, strlen(in)) != 0) {
+    return false;
+  }
+  outLen = olen;
+  return true;
+}
+
+bool constantTimeEqual(const uint8_t *a, const uint8_t *b, size_t n) {
+  uint8_t diff = 0;
+  for (size_t i = 0; i < n; i++) diff |= a[i] ^ b[i];
+  return diff == 0;
+}
+
+bool computeHmac(const char *text, uint8_t *tag) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (info == NULL) return false;
+  return mbedtls_md_hmac(info, HMAC_KEY, HMAC_KEY_SIZE,
+                         (const unsigned char *)text, strlen(text), tag) == 0;
+}
+
+bool buildSignedText(char *out, size_t outSize, const char *direction, const char *topic,
+                     uint32_t counter, const char *ivB64, const char *ctB64) {
+  int n = snprintf(out, outSize, "%s|%s|%s|%lu|%s|%s",
+                   deviceId, direction, topic, (unsigned long)counter, ivB64, ctB64);
+  return n > 0 && (size_t)n < outSize;
+}
+
+
+#ifndef DEVICE_ID
+#error "Define DEVICE_ID as esp32-a or esp32-b"
+#endif
+
+void buildIdentity() {
+  snprintf(deviceId, sizeof(deviceId), "%s", DEVICE_ID);
+
+  snprintf(tempTopic, sizeof(tempTopic),
+           "esp32/%s/temperature", deviceId);
+  snprintf(humTopic, sizeof(humTopic),
+           "esp32/%s/humidity", deviceId);
+  snprintf(buttonTopic, sizeof(buttonTopic),
+           "esp32/%s/button", deviceId);
+  snprintf(ledTopic, sizeof(ledTopic),
+           "esp32/%s/led", deviceId);
+
+  Serial.printf("Device ID: %s\n", deviceId);
+}
+
+void printProvisioningInfo() {
+  char aesB64[32];
+  char hmacB64[64];
+  b64Encode(AES_KEY, AES_KEY_SIZE, aesB64, sizeof(aesB64));
+  b64Encode(HMAC_KEY, HMAC_KEY_SIZE, hmacB64, sizeof(hmacB64));
+  Serial.printf("Server file name : %s_keys.json\n", deviceId);
+  Serial.printf("{Content : \"aes_key_b64\": \"%s\", \"hmac_key_b64\": \"%s\"}\n", aesB64, hmacB64);
+}
+
+
+void loadOrCreateKeys() {
+  prefs.begin("security", false);
+  bool haveKeys = prefs.getBytesLength("aes_key") == AES_KEY_SIZE && prefs.getBytesLength("hmac_key") == HMAC_KEY_SIZE;
+
+  if (haveKeys) {
+    prefs.getBytes("aes_key", AES_KEY, AES_KEY_SIZE);
+    prefs.getBytes("hmac_key", HMAC_KEY, HMAC_KEY_SIZE);
+    Serial.println("Provisioned keys loaded from NVS");
+    prefs.end();
+    return;
+  }
+
+  size_t aesLen = 0;
+  size_t hmacLen = 0;
+  bool aesOk = b64Decode(PROVISION_AES_B64, AES_KEY, AES_KEY_SIZE, aesLen);
+  bool hmacOk = b64Decode(PROVISION_HMAC_B64, HMAC_KEY, HMAC_KEY_SIZE, hmacLen);
+  if (!aesOk || aesLen != AES_KEY_SIZE ||
+      !hmacOk || hmacLen != HMAC_KEY_SIZE) {
+    Serial.println("ERROR: invalid provisioning keys");
+    prefs.end();
+    while (true) delay(1000);
+  }
+  prefs.putBytes("aes_key", AES_KEY, AES_KEY_SIZE);
+  prefs.putBytes("hmac_key", HMAC_KEY, HMAC_KEY_SIZE);
+  prefs.putUInt("tx_reserved", 0);
+  prefs.putUInt("rx_last", 0);
+  prefs.end();
+  Serial.println("Keys provisioned and stored in NVS");
+}
+
+
+void loadCounters() {
+  prefs.begin("security", false);
+  txCounter = prefs.getUInt("tx_reserved", 0);
+  txReserved = txCounter + TX_RESERVE_BLOCK;
+  prefs.putUInt("tx_reserved", txReserved);
+  rxCounter = prefs.getUInt("rx_last", 0);
+  prefs.end();
+  Serial.printf("Counters : TX starts after %lu, RX last accepted %lu\n", (unsigned long)txCounter, (unsigned long)rxCounter);
+}
+
+uint32_t nextTxCounter() {
+  txCounter++;
+  if (txCounter >= txReserved) {
+    txReserved = txCounter + TX_RESERVE_BLOCK;
+    prefs.begin("security", false);
+    prefs.putUInt("tx_reserved", txReserved);
+    prefs.end();
+  }
+  return txCounter;
+}
+
+void saveRxCounter() {
+  prefs.begin("security", false);
+  prefs.putUInt("rx_last", rxCounter);
+  prefs.end();
+}
+
+bool encryptAndSign(const char *topic, const char *plaintext, char *out, size_t outSize) {
+  size_t len = strlen(plaintext);
+  if (len > MAX_PLAINTEXT) {
+    Serial.println("Plaintext too long");
+    return false;
+  }
+
+  size_t paddedLen = ((len / BLOCK_SIZE) + 1) * BLOCK_SIZE;
+  uint8_t padded[MAX_CIPHERTEXT];
+  memcpy(padded, plaintext, len);
+  memset(padded + len, (uint8_t)(paddedLen - len), paddedLen - len);
+  uint8_t iv[IV_SIZE];
+  esp_fill_random(iv, IV_SIZE);
+
+  uint8_t ivWork[IV_SIZE];
+  memcpy(ivWork, iv, IV_SIZE);
+  uint8_t ciphertext[MAX_CIPHERTEXT];
+
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_enc(&aes, AES_KEY, AES_KEY_SIZE * 8);
+  int rc = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, paddedLen, ivWork, padded, ciphertext);
+  mbedtls_aes_free(&aes);
+  if (rc != 0) return false;
+
+  char ivB64[32];
+  char ctB64[96];
+  if (!b64Encode(iv, IV_SIZE, ivB64, sizeof(ivB64))) return false;
+  if (!b64Encode(ciphertext, paddedLen, ctB64, sizeof(ctB64))) return false;
+
+  uint32_t counter = nextTxCounter();
+  char signedText[SIGNED_BUF_SIZE];
+  if (!buildSignedText(signedText, sizeof(signedText), DIR_TX, topic, counter, ivB64, ctB64)) {
+    return false;
+  }
+
+  uint8_t tag[TAG_SIZE];
+  if (!computeHmac(signedText, tag)) return false;
+  char tagB64[64];
+  if (!b64Encode(tag, TAG_SIZE, tagB64, sizeof(tagB64))) return false;
+
+  int n = snprintf(out, outSize, "%lu|%s|%s|%s", (unsigned long)counter, ivB64, ctB64, tagB64);
+  return n > 0 && (size_t)n < outSize;
+}
+
+bool publishSecure(const char *topic, const char *plaintext) {
+  char message[MSG_BUF_SIZE];
+  if (!encryptAndSign(topic, plaintext, message, sizeof(message))) {
+    Serial.println("Encryption failed");
+    return false;
+  }
+  return mqtt.publish(topic, message);
+}
+
+bool verifyAndDecrypt(const char *topic, const byte *payload, unsigned int length, char *out, size_t outSize) {
+  if (length == 0 || length >= MSG_BUF_SIZE) {
+    Serial.println("REJECTED: bad message size");
+    return false;
+  }
+  char msg[MSG_BUF_SIZE];
+  memcpy(msg, payload, length);
+  msg[length] = '\0';
+
+  char *counterText = msg;
+  char *ivB64 = strchr(counterText, '|');
+  if (!ivB64) goto malformed;
+  *ivB64++ = '\0';
+  {
+    char *ctB64 = strchr(ivB64, '|');
+    if (!ctB64) goto malformed;
+    *ctB64++ = '\0';
+    char *tagB64 = strchr(ctB64, '|');
+    if (!tagB64) goto malformed;
+    *tagB64++ = '\0';
+    if (strchr(tagB64, '|')) goto malformed;
+
+    // Counter: digits only, fits in 32 bits
+    size_t cl = strlen(counterText);
+    if (cl == 0 || cl > 10) goto malformed;
+    uint64_t c = 0;
+    for (size_t i = 0; i < cl; i++) {
+      if (counterText[i] < '0' || counterText[i] > '9') goto malformed;
+      c = c * 10 + (counterText[i] - '0');
+    }
+    if (c > 0xFFFFFFFFULL) goto malformed;
+    uint32_t counter = (uint32_t)c;
+
+    // Base64 decode
+    uint8_t iv[IV_SIZE + 4];
+    uint8_t ciphertext[MAX_CIPHERTEXT + 4];
+    uint8_t receivedTag[TAG_SIZE + 4];
+    size_t ivLen = 0, ctLen = 0, tagLen = 0;
+
+    if (!b64Decode(ivB64, iv, sizeof(iv), ivLen) || ivLen != IV_SIZE) goto malformed;
+    if (!b64Decode(ctB64, ciphertext, sizeof(ciphertext), ctLen) ||
+        ctLen == 0 || ctLen > MAX_CIPHERTEXT || ctLen % BLOCK_SIZE != 0) goto malformed;
+    if (!b64Decode(tagB64, receivedTag, sizeof(receivedTag), tagLen) || tagLen != TAG_SIZE) goto malformed;
+
+    // HMAC
+    char signedText[SIGNED_BUF_SIZE];
+    if (!buildSignedText(signedText, sizeof(signedText), DIR_RX, topic, counter, ivB64, ctB64)) goto malformed;
+
+    uint8_t expectedTag[TAG_SIZE];
+    if (!computeHmac(signedText, expectedTag) || !constantTimeEqual(receivedTag, expectedTag, TAG_SIZE)) {
+      Serial.println("REJECTED: invalid HMAC");
+      return false;
+    }
+
+    // Counter
+    if (counter <= rxCounter) {
+      Serial.printf("REJECTED: replayed counter %lu (last accepted: %lu)\n",
+                    (unsigned long)counter, (unsigned long)rxCounter);
+      return false;
+    }
+
+    // Decryption
+    uint8_t plain[MAX_CIPHERTEXT];
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    mbedtls_aes_setkey_dec(&aes, AES_KEY, AES_KEY_SIZE * 8);
+    int rc = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, ctLen, iv, ciphertext, plain);
+    mbedtls_aes_free(&aes);
+    if (rc != 0) goto malformed;
+
+    // Padding
+    uint8_t pad = plain[ctLen - 1];
+    if (pad == 0 || pad > BLOCK_SIZE || pad > ctLen) goto malformed;
+    for (size_t i = ctLen - pad; i < ctLen; i++) {
+      if (plain[i] != pad) goto malformed;
+    }
+    size_t plainLen = ctLen - pad;
+    if (plainLen + 1 > outSize) goto malformed;
+
+    memcpy(out, plain, plainLen);
+    out[plainLen] = '\0';
+
+    rxCounter = counter;
+    saveRxCounter();
+    return true;
+  }
+malformed:
+  Serial.println("REJECTED: malformed message");
+  return false;
+}
+
+void callback(char *topic, byte *payload, unsigned int length) {
+  if (strcmp(topic, ledTopic) != 0) return;
+
+  char plain[MAX_PLAINTEXT + 1];
+  if (!verifyAndDecrypt(topic, payload, length, plain, sizeof(plain))) return;
+  if (plain[0] == '\0') return;
+
+  digitalWrite(ledPin, plain[0] == '1' ? HIGH : LOW);
+}
 
 void setup() {
   Serial.begin(9600);
@@ -58,52 +353,46 @@ void setup() {
   pinMode(ledPin, OUTPUT);
   pinMode(buttonPin, INPUT_PULLDOWN);
 
-  WiFi.mode(WIFI_STA); // Place l'ESP32 en mode station
-  WiFi.setAutoReconnect(true); // Reconnexion automatique en cas de perte du Wi-Fi
+  buildIdentity();
+
+  WiFi.mode(WIFI_STA);          // Mode station
+  WiFi.setAutoReconnect(true);  // Reconnexion automatique en cas de perte du Wi-Fi
   WiFi.begin(wifiSsid, wifiPassword);
 
+  loadOrCreateKeys();
+  loadCounters();
+
   mqtt.setServer(brokerIp, 1883);
+  mqtt.setBufferSize(512);
   mqtt.setCallback(callback);
   Serial.println("Connexion au Wi-Fi...");
 }
 
-
 void loop() {
-  // La connexion au broker nécessite une connexion Wi-Fi active
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
 
   const unsigned long now = millis();
 
-  // Gestion de la connexion et de la reconnexion au broker MQTT
+  // Espacement des tentatives de connexion/reconnexion de cinq secondes
   if (!mqtt.connected()) {
-
-    // Espacement des tentatives de connexion de cinq secondes
     if (now - lastMqttAttempt >= 5000) {
       lastMqttAttempt = now;
 
-      if (mqtt.connect(MQTT_CLIENT_ID)) {
+      if (mqtt.connect(deviceId)) {
         Serial.println("Connecte au broker MQTT");
-        mqtt.subscribe(LED_TOPIC); // Réabonnement après chaque connexion
+        mqtt.subscribe(ledTopic);  // Réabonnement après chaque connexion
       } else {
         Serial.print("Echec MQTT, code ");
         Serial.println(mqtt.state());
       }
     }
-
     return;
   }
 
-  // Traitement du trafic MQTT et des paquets de maintien de connexion
   mqtt.loop();
 
-
-  //---------------------------
-  //Traitement du bouton
-  //---------------------------
-
-  // Détection des changements d'état du bouton 
   int rawButtonState = digitalRead(buttonPin);
 
   if (rawButtonState != lastRawButtonState) {
@@ -111,34 +400,26 @@ void loop() {
     lastRawButtonState = rawButtonState;
   }
 
-  if (millis() - lastDebounceTime > debounceDelay &&
-      rawButtonState != stableButtonState) {
+  if (millis() - lastDebounceTime > debounceDelay && rawButtonState != stableButtonState) {
     stableButtonState = rawButtonState;
 
-    // Publication de l'état du bouton uniquement lors d'un changement stable (valeur précédente == valeur actuelle)
-    const char* message = (stableButtonState == HIGH) ? "1" : "0";
-    mqtt.publish(BUTTON_TARGET_TOPIC, message);
+    // Event published on OUR OWN button topic; the server relays it to the peer's LED
+    const char *message = (stableButtonState == HIGH) ? "1" : "0";
+    if (!publishSecure(buttonTopic, message)) {
+      Serial.println("Echec de publication du bouton");
+    }
   }
 
-
-  // Lecture et publication des mesures toutes les cinq secondes
-  // sans bloquer le traitement du trafic MQTT entre deux acquisitions
+  // ---------- DHT11 every 5 s ----------
   if (now - lastReading < 5000) {
     return;
   }
-
   lastReading = now;
-
-  //---------------------------
-  //Traitement du capteur DHT11
-  //---------------------------
 
   int temperature = 0;
   int humidity = 0;
-
   const int result = dht11.readTemperatureHumidity(temperature, humidity);
 
-  // Ne publie pas de mesures si la lecture du capteur a échoué
   if (result != 0) {
     Serial.println(DHT11::getErrorString(result));
     return;
@@ -146,15 +427,13 @@ void loop() {
 
   Serial.printf("DHT11 : %d C, %d %%\n", temperature, humidity);
 
-  const String temperatureText(temperature); 
-  const String humidityText(humidity);
+  char temperatureText[12];
+  char humidityText[12];
+  snprintf(temperatureText, sizeof(temperatureText), "%d", temperature);
+  snprintf(humidityText, sizeof(humidityText), "%d", humidity);
 
-  //Publication Température + Humidité
-  const bool temperatureSent =
-      mqtt.publish(TEMP_TOPIC, temperatureText.c_str());
-
-  const bool humiditySent =
-      mqtt.publish(HUM_TOPIC, humidityText.c_str());
+  const bool temperatureSent = publishSecure(tempTopic, temperatureText);
+  const bool humiditySent = publishSecure(humTopic, humidityText);
 
   if (!temperatureSent || !humiditySent) {
     Serial.println("Echec de publication MQTT");
