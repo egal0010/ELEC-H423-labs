@@ -13,6 +13,7 @@ python key_manager.py --provision esp32-b --out esp32-b_keys.json
   ```
   python data_real_time.py --mode secure
   ```
+- Note that for every change with --mode, you need to change the value of SECURITY_MODE in the .ino file
 ## Demonstration pipeline
 - Capture MQTT traffic with Wireshark (filter : ```tcp.port == 1883```
 ### Replay protection
