@@ -12,6 +12,7 @@ const char *wifiPassword = "PROPRE A CHACUN";
 const char *brokerIp = "PROPRE A CHACUN";
 
 #define PRINT_KEYS_ON_BOOT 0
+#define DEVICE_ID "esp32-b"
 
 // ---------- Hardware ----------
 DHT11 dht11(26);
@@ -30,8 +31,8 @@ char buttonTopic[48];
 char ledTopic[48];
 
 // ---------- Crypto constants ----------
-const char *PROVISION_AES_B64 = "sNfFJNSBZfTA5TRbypU2tQ==";
-const char *PROVISION_HMAC_B64 = "E7qDgMDs61EQ+Yj10E8RB+dCzYUzKprfsoGIKbb/kDw=";
+const char *PROVISION_AES_B64 = "fknjDWsalSfC41rbNlh6mQ==";
+const char *PROVISION_HMAC_B64 = "mWmTIs06u6mtDO5C10g+FksdSemapP6JgKSLhXtQCrE=";
 
 const size_t AES_KEY_SIZE = 16;
 const size_t HMAC_KEY_SIZE = 32;
@@ -104,7 +105,6 @@ bool buildSignedText(char *out, size_t outSize, const char *direction, const cha
   return n > 0 && (size_t)n < outSize;
 }
 
-
 #ifndef DEVICE_ID
 #error "Define DEVICE_ID as esp32-a or esp32-b"
 #endif
@@ -135,17 +135,6 @@ void printProvisioningInfo() {
 
 
 void loadOrCreateKeys() {
-  prefs.begin("security", false);
-  bool haveKeys = prefs.getBytesLength("aes_key") == AES_KEY_SIZE && prefs.getBytesLength("hmac_key") == HMAC_KEY_SIZE;
-
-  if (haveKeys) {
-    prefs.getBytes("aes_key", AES_KEY, AES_KEY_SIZE);
-    prefs.getBytes("hmac_key", HMAC_KEY, HMAC_KEY_SIZE);
-    Serial.println("Provisioned keys loaded from NVS");
-    prefs.end();
-    return;
-  }
-
   size_t aesLen = 0;
   size_t hmacLen = 0;
   bool aesOk = b64Decode(PROVISION_AES_B64, AES_KEY, AES_KEY_SIZE, aesLen);
@@ -153,15 +142,33 @@ void loadOrCreateKeys() {
   if (!aesOk || aesLen != AES_KEY_SIZE ||
       !hmacOk || hmacLen != HMAC_KEY_SIZE) {
     Serial.println("ERROR: invalid provisioning keys");
-    prefs.end();
     while (true) delay(1000);
   }
-  prefs.putBytes("aes_key", AES_KEY, AES_KEY_SIZE);
-  prefs.putBytes("hmac_key", HMAC_KEY, HMAC_KEY_SIZE);
-  prefs.putUInt("tx_reserved", 0);
-  prefs.putUInt("rx_last", 0);
+
+  if (!prefs.begin("security", false)) {
+    Serial.println("ERROR: could not open security NVS");
+    while (true) delay(1000);
+  }
+
+  uint8_t storedAes[AES_KEY_SIZE];
+  uint8_t storedHmac[HMAC_KEY_SIZE];
+  bool aesMatches = prefs.getBytesLength("aes_key") == AES_KEY_SIZE &&
+                    prefs.getBytes("aes_key", storedAes, sizeof(storedAes)) == AES_KEY_SIZE &&
+                    constantTimeEqual(storedAes, AES_KEY, AES_KEY_SIZE);
+  bool hmacMatches = prefs.getBytesLength("hmac_key") == HMAC_KEY_SIZE &&
+                     prefs.getBytes("hmac_key", storedHmac, sizeof(storedHmac)) == HMAC_KEY_SIZE &&
+                     constantTimeEqual(storedHmac, HMAC_KEY, HMAC_KEY_SIZE);
+
+  bool aesStored = aesMatches || prefs.putBytes("aes_key", AES_KEY, AES_KEY_SIZE) == AES_KEY_SIZE;
+  bool hmacStored = hmacMatches || prefs.putBytes("hmac_key", HMAC_KEY, HMAC_KEY_SIZE) == HMAC_KEY_SIZE;
   prefs.end();
-  Serial.println("Keys provisioned and stored in NVS");
+
+  if (!aesStored || !hmacStored) {
+    Serial.println("ERROR: could not save provisioning keys in NVS");
+    while (true) delay(1000);
+  }
+
+  Serial.println(aesMatches && hmacMatches ? "Provisioned keys match NVS" : "Provisioned keys updated in NVS");
 }
 
 
