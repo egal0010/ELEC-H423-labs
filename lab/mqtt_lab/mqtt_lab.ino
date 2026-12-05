@@ -6,6 +6,28 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/md.h>
 
+// ---------- Security mode ----------
+// Must match SECURITY_MODE in the Python server ("none" / "counter" / "hmac" / "secure").
+// Change it, then reflash BOTH ESP32s.
+#define MODE_NONE 0     // plaintext, no counter, no HMAC
+#define MODE_COUNTER 1  // plaintext + counter
+#define MODE_HMAC 2     // plaintext + counter + HMAC-SHA256
+#define MODE_SECURE 3   // counter + IV + AES-128-CBC + HMAC-SHA256
+
+#ifndef SECURITY_MODE
+#define SECURITY_MODE MODE_SECURE  // default
+#endif
+
+#if SECURITY_MODE < MODE_NONE || SECURITY_MODE > MODE_SECURE
+#error "Invalid SECURITY_MODE"
+#endif
+
+const bool USES_COUNTER = (SECURITY_MODE != MODE_NONE);
+const char *SECURITY_MODE_NAME =
+    SECURITY_MODE == MODE_NONE ? "NONE" :
+    SECURITY_MODE == MODE_COUNTER ? "COUNTER" :
+    SECURITY_MODE == MODE_HMAC ? "HMAC" : "SECURE";
+
 // ---------- Wi-Fi / MQTT ----------
 const char *wifiSsid = "PROPRE A CHACUN";
 const char *wifiPassword = "PROPRE A CHACUN";
@@ -94,14 +116,18 @@ bool constantTimeEqual(const uint8_t *a, const uint8_t *b, size_t n) {
 bool computeHmac(const char *text, uint8_t *tag) {
   const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
   if (info == NULL) return false;
-  return mbedtls_md_hmac(info, HMAC_KEY, HMAC_KEY_SIZE,
-                         (const unsigned char *)text, strlen(text), tag) == 0;
+  return mbedtls_md_hmac(info, HMAC_KEY, HMAC_KEY_SIZE, (const unsigned char *)text, strlen(text), tag) == 0;
 }
 
-bool buildSignedText(char *out, size_t outSize, const char *direction, const char *topic,
-                     uint32_t counter, const char *ivB64, const char *ctB64) {
-  int n = snprintf(out, outSize, "%s|%s|%s|%lu|%s|%s",
-                   deviceId, direction, topic, (unsigned long)counter, ivB64, ctB64);
+// SECURE mode: device|direction|topic|counter|iv|ciphertext
+bool buildSignedText(char *out, size_t outSize, const char *direction, const char *topic, uint32_t counter, const char *ivB64, const char *ctB64) {
+  int n = snprintf(out, outSize, "%s|%s|%s|%lu|%s|%s", deviceId, direction, topic, (unsigned long)counter, ivB64, ctB64);
+  return n > 0 && (size_t)n < outSize;
+}
+
+// HMAC mode: device|direction|topic|counter|plaintext
+bool buildSignedPlain(char *out, size_t outSize, const char *direction, const char *topic, uint32_t counter, const char *plaintext) {
+  int n = snprintf(out, outSize, "%s|%s|%s|%lu|%s", deviceId, direction, topic, (unsigned long)counter, plaintext);
   return n > 0 && (size_t)n < outSize;
 }
 
@@ -111,17 +137,13 @@ bool buildSignedText(char *out, size_t outSize, const char *direction, const cha
 
 void buildIdentity() {
   snprintf(deviceId, sizeof(deviceId), "%s", DEVICE_ID);
-
-  snprintf(tempTopic, sizeof(tempTopic),
-           "esp32/%s/temperature", deviceId);
-  snprintf(humTopic, sizeof(humTopic),
-           "esp32/%s/humidity", deviceId);
-  snprintf(buttonTopic, sizeof(buttonTopic),
-           "esp32/%s/button", deviceId);
-  snprintf(ledTopic, sizeof(ledTopic),
-           "esp32/%s/led", deviceId);
+  snprintf(tempTopic, sizeof(tempTopic), "esp32/%s/temperature", deviceId);
+  snprintf(humTopic, sizeof(humTopic), "esp32/%s/humidity", deviceId);
+  snprintf(buttonTopic, sizeof(buttonTopic), "esp32/%s/button", deviceId);
+  snprintf(ledTopic, sizeof(ledTopic), "esp32/%s/led", deviceId);
 
   Serial.printf("Device ID: %s\n", deviceId);
+  Serial.printf("Security mode: %s\n", SECURITY_MODE_NAME);
 }
 
 void printProvisioningInfo() {
@@ -152,12 +174,8 @@ void loadOrCreateKeys() {
 
   uint8_t storedAes[AES_KEY_SIZE];
   uint8_t storedHmac[HMAC_KEY_SIZE];
-  bool aesMatches = prefs.getBytesLength("aes_key") == AES_KEY_SIZE &&
-                    prefs.getBytes("aes_key", storedAes, sizeof(storedAes)) == AES_KEY_SIZE &&
-                    constantTimeEqual(storedAes, AES_KEY, AES_KEY_SIZE);
-  bool hmacMatches = prefs.getBytesLength("hmac_key") == HMAC_KEY_SIZE &&
-                     prefs.getBytes("hmac_key", storedHmac, sizeof(storedHmac)) == HMAC_KEY_SIZE &&
-                     constantTimeEqual(storedHmac, HMAC_KEY, HMAC_KEY_SIZE);
+  bool aesMatches = prefs.getBytesLength("aes_key") == AES_KEY_SIZE && prefs.getBytes("aes_key", storedAes, sizeof(storedAes)) == AES_KEY_SIZE && constantTimeEqual(storedAes, AES_KEY, AES_KEY_SIZE);
+  bool hmacMatches = prefs.getBytesLength("hmac_key") == HMAC_KEY_SIZE && prefs.getBytes("hmac_key", storedHmac, sizeof(storedHmac)) == HMAC_KEY_SIZE && constantTimeEqual(storedHmac, HMAC_KEY, HMAC_KEY_SIZE);
 
   bool aesStored = aesMatches || prefs.putBytes("aes_key", AES_KEY, AES_KEY_SIZE) == AES_KEY_SIZE;
   bool hmacStored = hmacMatches || prefs.putBytes("hmac_key", HMAC_KEY, HMAC_KEY_SIZE) == HMAC_KEY_SIZE;
@@ -173,6 +191,11 @@ void loadOrCreateKeys() {
 
 
 void loadCounters() {
+  if (!USES_COUNTER) {
+    Serial.println("Counters : not used in this mode");
+    return;
+  }
+
   prefs.begin("security", false);
   txCounter = prefs.getUInt("tx_reserved", 0);
   txReserved = txCounter + TX_RESERVE_BLOCK;
@@ -199,12 +222,79 @@ void saveRxCounter() {
   prefs.end();
 }
 
-bool encryptAndSign(const char *topic, const char *plaintext, char *out, size_t outSize) {
-  size_t len = strlen(plaintext);
-  if (len > MAX_PLAINTEXT) {
-    Serial.println("Plaintext too long");
-    return false;
+// ---------- Shared helpers for message parsing ----------
+bool rejectMalformed() {
+  Serial.println("REJECTED: malformed message");
+  return false;
+}
+
+// Counter: ASCII digits only, fits in 32 bits
+bool parseCounter(const char *text, uint32_t &counter) {
+  size_t cl = strlen(text);
+  if (cl == 0 || cl > 10) return false;
+  uint64_t c = 0;
+  for (size_t i = 0; i < cl; i++) {
+    if (text[i] < '0' || text[i] > '9') return false;
+    c = c * 10 + (text[i] - '0');
   }
+  if (c > 0xFFFFFFFFULL) return false;
+  counter = (uint32_t)c;
+  return true;
+}
+
+bool isReplay(uint32_t counter) {
+  if (counter <= rxCounter) {
+    Serial.printf("REJECTED: replayed counter %lu (last accepted: %lu)\n",
+                  (unsigned long)counter, (unsigned long)rxCounter);
+    return true;
+  }
+  return false;
+}
+
+void acceptRxCounter(uint32_t counter) {
+  rxCounter = counter;
+  saveRxCounter();
+}
+
+bool copyPlaintext(const char *src, char *out, size_t outSize) {
+  size_t n = strlen(src);
+  if (n + 1 > outSize) return false;
+  memcpy(out, src, n + 1);
+  return true;
+}
+
+// NONE : plaintext
+bool encodeNone(const char *topic, const char *plaintext, char *out, size_t outSize) {
+  int n = snprintf(out, outSize, "%s", plaintext);
+  return n > 0 && (size_t)n < outSize;
+}
+
+// COUNTER : counter|plaintext
+bool encodeCounter(const char *topic, const char *plaintext, char *out, size_t outSize) {
+  uint32_t counter = nextTxCounter();
+  int n = snprintf(out, outSize, "%lu|%s", (unsigned long)counter, plaintext);
+  return n > 0 && (size_t)n < outSize;
+}
+
+// HMAC : counter|plaintext|HMAC
+bool encodeHmac(const char *topic, const char *plaintext, char *out, size_t outSize) {
+  uint32_t counter = nextTxCounter();
+
+  char signedText[SIGNED_BUF_SIZE];
+  if (!buildSignedPlain(signedText, sizeof(signedText), DIR_TX, topic, counter, plaintext)) return false;
+
+  uint8_t tag[TAG_SIZE];
+  if (!computeHmac(signedText, tag)) return false;
+  char tagB64[64];
+  if (!b64Encode(tag, TAG_SIZE, tagB64, sizeof(tagB64))) return false;
+
+  int n = snprintf(out, outSize, "%lu|%s|%s", (unsigned long)counter, plaintext, tagB64);
+  return n > 0 && (size_t)n < outSize;
+}
+
+// SECURE : counter|IV|ciphertext|HMAC  (unchanged logic)
+bool encodeSecure(const char *topic, const char *plaintext, char *out, size_t outSize) {
+  size_t len = strlen(plaintext);
 
   size_t paddedLen = ((len / BLOCK_SIZE) + 1) * BLOCK_SIZE;
   uint8_t padded[MAX_CIPHERTEXT];
@@ -244,24 +334,93 @@ bool encryptAndSign(const char *topic, const char *plaintext, char *out, size_t 
   return n > 0 && (size_t)n < outSize;
 }
 
-bool publishSecure(const char *topic, const char *plaintext) {
+// Dispatcher: picks the encoder for the compile-time mode
+bool encodeMessage(const char *topic, const char *plaintext, char *out, size_t outSize) {
+  if (strlen(plaintext) > MAX_PLAINTEXT) {
+    Serial.println("Plaintext too long");
+    return false;
+  }
+
+  switch (SECURITY_MODE) {
+    case MODE_NONE:    return encodeNone(topic, plaintext, out, outSize);
+    case MODE_COUNTER: return encodeCounter(topic, plaintext, out, outSize);
+    case MODE_HMAC:    return encodeHmac(topic, plaintext, out, outSize);
+    default:           return encodeSecure(topic, plaintext, out, outSize);
+  }
+}
+
+bool publishMessage(const char *topic, const char *plaintext) {
   char message[MSG_BUF_SIZE];
-  if (!encryptAndSign(topic, plaintext, message, sizeof(message))) {
-    Serial.println("Encryption failed");
+  if (!encodeMessage(topic, plaintext, message, sizeof(message))) {
+    Serial.println("Encoding failed");
     return false;
   }
   return mqtt.publish(topic, message);
 }
 
-bool verifyAndDecrypt(const char *topic, const byte *payload, unsigned int length, char *out, size_t outSize) {
-  if (length == 0 || length >= MSG_BUF_SIZE) {
-    Serial.println("REJECTED: bad message size");
+// NONE : plaintext
+bool decodeNone(const char *topic, char *msg, char *out, size_t outSize) {
+  if (!copyPlaintext(msg, out, outSize)) return rejectMalformed();
+  return true;
+}
+
+// COUNTER : counter|plaintext
+bool decodeCounter(const char *topic, char *msg, char *out, size_t outSize) {
+  char *plainText = strchr(msg, '|');
+  if (!plainText) return rejectMalformed();
+  *plainText++ = '\0';
+  if (strchr(plainText, '|')) return rejectMalformed();
+
+  uint32_t counter;
+  if (!parseCounter(msg, counter)) return rejectMalformed();
+
+  if (isReplay(counter)) return false;
+  if (!copyPlaintext(plainText, out, outSize)) return rejectMalformed();
+
+  acceptRxCounter(counter);
+  return true;
+}
+
+// HMAC : counter|plaintext|HMAC
+bool decodeHmac(const char *topic, char *msg, char *out, size_t outSize) {
+  char *plainText = strchr(msg, '|');
+  if (!plainText) return rejectMalformed();
+  *plainText++ = '\0';
+  char *tagB64 = strchr(plainText, '|');
+  if (!tagB64) return rejectMalformed();
+  *tagB64++ = '\0';
+  if (strchr(tagB64, '|')) return rejectMalformed();
+
+  uint32_t counter;
+  if (!parseCounter(msg, counter)) return rejectMalformed();
+  if (strlen(plainText) > MAX_PLAINTEXT) return rejectMalformed();
+
+  uint8_t receivedTag[TAG_SIZE + 4];
+  size_t tagLen = 0;
+  if (!b64Decode(tagB64, receivedTag, sizeof(receivedTag), tagLen) || tagLen != TAG_SIZE) {
+    return rejectMalformed();
+  }
+
+  char signedText[SIGNED_BUF_SIZE];
+  if (!buildSignedPlain(signedText, sizeof(signedText), DIR_RX, topic, counter, plainText)) {
+    return rejectMalformed();
+  }
+
+  uint8_t expectedTag[TAG_SIZE];
+  if (!computeHmac(signedText, expectedTag) || !constantTimeEqual(receivedTag, expectedTag, TAG_SIZE)) {
+    Serial.println("REJECTED: invalid HMAC");
     return false;
   }
-  char msg[MSG_BUF_SIZE];
-  memcpy(msg, payload, length);
-  msg[length] = '\0';
 
+  if (isReplay(counter)) return false;
+  if (!copyPlaintext(plainText, out, outSize)) return rejectMalformed();
+
+  acceptRxCounter(counter);
+  return true;
+}
+
+// SECURE : counter|IV|ciphertext|HMAC  (original logic, HMAC checked before decryption)
+bool decodeSecure(const char *topic, char *msg, char *out, size_t outSize) {
   char *counterText = msg;
   char *ivB64 = strchr(counterText, '|');
   if (!ivB64) goto malformed;
@@ -276,15 +435,8 @@ bool verifyAndDecrypt(const char *topic, const byte *payload, unsigned int lengt
     if (strchr(tagB64, '|')) goto malformed;
 
     // Counter: digits only, fits in 32 bits
-    size_t cl = strlen(counterText);
-    if (cl == 0 || cl > 10) goto malformed;
-    uint64_t c = 0;
-    for (size_t i = 0; i < cl; i++) {
-      if (counterText[i] < '0' || counterText[i] > '9') goto malformed;
-      c = c * 10 + (counterText[i] - '0');
-    }
-    if (c > 0xFFFFFFFFULL) goto malformed;
-    uint32_t counter = (uint32_t)c;
+    uint32_t counter;
+    if (!parseCounter(counterText, counter)) goto malformed;
 
     // Base64 decode
     uint8_t iv[IV_SIZE + 4];
@@ -308,11 +460,7 @@ bool verifyAndDecrypt(const char *topic, const byte *payload, unsigned int lengt
     }
 
     // Counter
-    if (counter <= rxCounter) {
-      Serial.printf("REJECTED: replayed counter %lu (last accepted: %lu)\n",
-                    (unsigned long)counter, (unsigned long)rxCounter);
-      return false;
-    }
+    if (isReplay(counter)) return false;
 
     // Decryption
     uint8_t plain[MAX_CIPHERTEXT];
@@ -335,20 +483,36 @@ bool verifyAndDecrypt(const char *topic, const byte *payload, unsigned int lengt
     memcpy(out, plain, plainLen);
     out[plainLen] = '\0';
 
-    rxCounter = counter;
-    saveRxCounter();
+    acceptRxCounter(counter);
     return true;
   }
 malformed:
-  Serial.println("REJECTED: malformed message");
-  return false;
+  return rejectMalformed();
+}
+
+// Dispatcher: picks the decoder for the compile-time mode
+bool decodeMessage(const char *topic, const byte *payload, unsigned int length, char *out, size_t outSize) {
+  if (length == 0 || length >= MSG_BUF_SIZE) {
+    Serial.println("REJECTED: bad message size");
+    return false;
+  }
+  char msg[MSG_BUF_SIZE];
+  memcpy(msg, payload, length);
+  msg[length] = '\0';
+
+  switch (SECURITY_MODE) {
+    case MODE_NONE:    return decodeNone(topic, msg, out, outSize);
+    case MODE_COUNTER: return decodeCounter(topic, msg, out, outSize);
+    case MODE_HMAC:    return decodeHmac(topic, msg, out, outSize);
+    default:           return decodeSecure(topic, msg, out, outSize);
+  }
 }
 
 void callback(char *topic, byte *payload, unsigned int length) {
   if (strcmp(topic, ledTopic) != 0) return;
 
   char plain[MAX_PLAINTEXT + 1];
-  if (!verifyAndDecrypt(topic, payload, length, plain, sizeof(plain))) return;
+  if (!decodeMessage(topic, payload, length, plain, sizeof(plain))) return;
   if (plain[0] == '\0') return;
 
   digitalWrite(ledPin, plain[0] == '1' ? HIGH : LOW);
@@ -412,12 +576,11 @@ void loop() {
 
     // Event published on OUR OWN button topic; the server relays it to the peer's LED
     const char *message = (stableButtonState == HIGH) ? "1" : "0";
-    if (!publishSecure(buttonTopic, message)) {
+    if (!publishMessage(buttonTopic, message)) {
       Serial.println("Echec de publication du bouton");
     }
   }
 
-  // ---------- DHT11 every 5 s ----------
   if (now - lastReading < 5000) {
     return;
   }
@@ -439,8 +602,8 @@ void loop() {
   snprintf(temperatureText, sizeof(temperatureText), "%d", temperature);
   snprintf(humidityText, sizeof(humidityText), "%d", humidity);
 
-  const bool temperatureSent = publishSecure(tempTopic, temperatureText);
-  const bool humiditySent = publishSecure(humTopic, humidityText);
+  const bool temperatureSent = publishMessage(tempTopic, temperatureText);
+  const bool humiditySent = publishMessage(humTopic, humidityText);
 
   if (!temperatureSent || !humiditySent) {
     Serial.println("Echec de publication MQTT");
