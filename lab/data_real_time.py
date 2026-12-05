@@ -2,15 +2,38 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import time
 from pathlib import Path
 from queue import Queue, Empty
-
+import argparse
 import matplotlib.pyplot as plt
 import paho.mqtt.client as mqtt
 from Crypto.Cipher import AES
 from Crypto.Random import get_random_bytes
 from Crypto.Util.Padding import pad, unpad
+
+parser = argparse.ArgumentParser(
+    description="ESP32 MQTT server"
+)
+
+parser.add_argument(
+    "--mode",
+    choices=["none", "counter", "hmac", "secure"],
+    default=os.environ.get("SECURITY_MODE", "secure"),
+    help="Security mode (default: secure)"
+)
+
+args = parser.parse_args()
+SECURITY_MODE = args.mode.strip().lower()
+if SECURITY_MODE not in ("none", "counter", "hmac", "secure"):
+    parser.error(f"invalid security mode: {args.mode!r}")
+    
+USES_COUNTER = SECURITY_MODE in ("counter", "hmac", "secure")
+USES_HMAC = SECURITY_MODE in ("hmac", "secure")
+USES_AES = SECURITY_MODE == "secure"
+
+print(f"Security mode: {SECURITY_MODE.upper()}")
 
 # ---------- MQTT ----------
 MQTT_BROKER = "localhost"
@@ -24,19 +47,21 @@ PEER = {"esp32-a": "esp32-b", "esp32-b": "esp32-a"}
 SENSOR_TOPICS = [f"esp32/{device}/{kind}" for device in DEVICES for kind in ("temperature", "humidity")]
 BUTTON_TOPICS = [f"esp32/{device}/button" for device in DEVICES]
 
-# ---------- KEYS ----------
+# ---------- KEYS (only needed when HMAC / AES is used) ----------
 AES_KEY = {}
 HMAC_KEY = {}
 
-for device in DEVICES:
-    with open(Path(__file__).with_name(f"{device}_keys.json"), "r", encoding="utf-8") as file:
-        keys = json.load(file)
-    if keys.get("device_id") != device:
-        raise ValueError(f"Wrong ID in key file for {device}")
-    AES_KEY[device] = base64.b64decode(keys["aes_key_b64"])
-    HMAC_KEY[device] = base64.b64decode(keys["hmac_key_b64"])
+if USES_HMAC:
+    for device in DEVICES:
+        with open(Path(__file__).with_name(f"{device}_keys.json"), "r", encoding="utf-8") as file:
+            keys = json.load(file)
+        if keys.get("device_id") != device:
+            raise ValueError(f"Wrong ID in key file for {device}")
+        AES_KEY[device] = base64.b64decode(keys["aes_key_b64"])
+        HMAC_KEY[device] = base64.b64decode(keys["hmac_key_b64"])
 
 
+# ---------- COUNTERS (persistent, only used when the mode needs them) ----------
 def load_counter(device, name):
     file = Path(__file__).with_name(f"{device}_{name}_counter.txt")
     if file.exists():
@@ -44,60 +69,132 @@ def load_counter(device, name):
     return 0
 
 
-last_counter = {device: load_counter(device, "last") for device in DEVICES}
-sent_counter = {device: load_counter(device, "sent") for device in DEVICES}
+if USES_COUNTER:
+    last_counter = {device: load_counter(device, "last") for device in DEVICES}
+    sent_counter = {device: load_counter(device, "sent") for device in DEVICES}
+else:
+    last_counter = {}
+    sent_counter = {}
+
+
+def parse_counter(text):
+    """Strict parsing: ASCII digits only, fits in 32 bits (same rule as the ESP32)."""
+    if not (text.isascii() and text.isdigit()) or len(text) > 10:
+        raise ValueError("bad counter")
+    value = int(text)
+    if value > 0xFFFFFFFF:
+        raise ValueError("bad counter")
+    return value
+
+
+
+
+
+def accept_counter(device, counter):
+    last_counter[device] = counter
+    Path(__file__).with_name(f"{device}_last_counter.txt").write_text(str(counter))
+
+
+def compute_tag(device, direction, topic, counter, body):
+    """
+    HMAC-SHA256 over  device|direction|topic|counter|body
+      - HMAC mode  : body = plaintext
+      - SECURE mode: body = iv_b64|ciphertext_b64
+    """
+    signed_text = f"{device}|{direction}|{topic}|{counter}|{body}"
+    return hmac.new(HMAC_KEY[device], signed_text.encode("utf-8"), hashlib.sha256).digest()
 
 
 # ---------- SECURITY ----------
 def verify_and_decrypt(topic, payload):
     """
-    Message format: counter|IV|ciphertext|HMAC  (IV, ciphertext, HMAC in Base64)
-    Returns the decrypted text if the message is authentic and new, else None.
+    Message format depends on SECURITY_MODE:
+      none    : plaintext
+      counter : counter|plaintext
+      hmac    : counter|plaintext|HMAC
+      secure  : counter|IV|ciphertext|HMAC     (IV, ciphertext, HMAC in Base64)
+    Returns the plaintext if the message is acceptable, else None.
     """
-    device = topic.split("/")[1]
+    topic_parts = topic.split("/")
+    if len(topic_parts) < 2 or topic_parts[1] not in DEVICES:
+        print(f"REJECTED: unknown device in topic {topic}")
+        return None
+    device = topic_parts[1]
     try:
-        counter_text, iv_b64, ciphertext_b64, tag_b64 = payload.decode("utf-8").split("|")
-        counter = int(counter_text)
-        iv = base64.b64decode(iv_b64, validate=True)
-        ciphertext = base64.b64decode(ciphertext_b64, validate=True)
-        received_tag = base64.b64decode(tag_b64, validate=True)
+        raw = payload.decode("utf-8")
+        if SECURITY_MODE == "none":
+            return raw
+        fields = raw.split("|")
+        
+        if SECURITY_MODE == "counter":
+            if len(fields) != 2:
+                raise ValueError("wrong field count")
+            counter = parse_counter(fields[0])
+            plaintext = fields[1]
 
-        signed_text = f"{device}|{DEVICE_TO_SERVER}|{topic}|{counter}|{iv_b64}|{ciphertext_b64}"
-        expected_tag = hmac.new(HMAC_KEY[device], signed_text.encode("utf-8"), hashlib.sha256).digest()
+        elif SECURITY_MODE == "hmac":
+            if len(fields) != 3:
+                raise ValueError("wrong field count")
+            counter = parse_counter(fields[0])
+            plaintext = fields[1]
+            received_tag = base64.b64decode(fields[2], validate=True)
 
-        if not hmac.compare_digest(received_tag, expected_tag):
-            print(f"REJECTED: invalid HMAC from {device}")
-            return None
+            expected_tag = compute_tag(device, DEVICE_TO_SERVER, topic, counter, plaintext)
+            if not hmac.compare_digest(received_tag, expected_tag):
+                print(f"REJECTED: invalid HMAC from {device}")
+                return None
 
+        else:  # secure
+            if len(fields) != 4:
+                raise ValueError("wrong field count")
+            counter_text, iv_b64, ciphertext_b64, tag_b64 = fields
+            counter = parse_counter(counter_text)
+            iv = base64.b64decode(iv_b64, validate=True)
+            ciphertext = base64.b64decode(ciphertext_b64, validate=True)
+            received_tag = base64.b64decode(tag_b64, validate=True)
+
+            # HMAC is verified BEFORE any decryption
+            expected_tag = compute_tag(device, DEVICE_TO_SERVER, topic, counter, f"{iv_b64}|{ciphertext_b64}")
+            if not hmac.compare_digest(received_tag, expected_tag):
+                print(f"REJECTED: invalid HMAC from {device}")
+                return None
+
+        # Replay protection (counter / hmac / secure)
         if counter <= last_counter[device]:
             print(f"REJECTED: replayed counter {counter} from {device} (last accepted: {last_counter[device]})")
             return None
 
-        plaintext = unpad(AES.new(AES_KEY[device], AES.MODE_CBC, iv).decrypt(ciphertext), AES.block_size).decode("utf-8")
+        if USES_AES:
+            plaintext = unpad(AES.new(AES_KEY[device], AES.MODE_CBC, iv).decrypt(ciphertext), AES.block_size).decode("utf-8")
 
     except ValueError:
         print("REJECTED: malformed message")
         return None
 
-    last_counter[device] = counter
-    Path(__file__).with_name(f"{device}_last_counter.txt").write_text(str(counter))
+    accept_counter(device, counter)
     return plaintext
 
 
 def encrypt_and_sign(device, topic, plaintext):
+    """Builds the outgoing payload (server -> device) according to SECURITY_MODE."""
+    if SECURITY_MODE == "none":
+        return plaintext
     sent_counter[device] += 1
     counter = sent_counter[device]
     Path(__file__).with_name(f"{device}_sent_counter.txt").write_text(str(counter))
-
+    if SECURITY_MODE == "counter":
+        return f"{counter}|{plaintext}"
+    if SECURITY_MODE == "hmac":
+        tag_b64 = base64.b64encode(compute_tag(device, SERVER_TO_DEVICE, topic, counter, plaintext)).decode("ascii")
+        return f"{counter}|{plaintext}|{tag_b64}"
+    # secure
     iv = get_random_bytes(16)
     ciphertext = AES.new(AES_KEY[device], AES.MODE_CBC, iv).encrypt(pad(plaintext.encode("utf-8"), AES.block_size))
     iv_b64 = base64.b64encode(iv).decode("ascii")
     ciphertext_b64 = base64.b64encode(ciphertext).decode("ascii")
 
-    signed_text = f"{device}|{SERVER_TO_DEVICE}|{topic}|{counter}|{iv_b64}|{ciphertext_b64}"
-    tag = hmac.new(HMAC_KEY[device], signed_text.encode("utf-8"), hashlib.sha256).digest()
+    tag = compute_tag(device, SERVER_TO_DEVICE, topic, counter, f"{iv_b64}|{ciphertext_b64}")
     tag_b64 = base64.b64encode(tag).decode("ascii")
-
     return f"{counter}|{iv_b64}|{ciphertext_b64}|{tag_b64}"
 
 
@@ -130,7 +227,7 @@ for device in DEVICES:
             label=device
         )
 
-ax_temp.set_title("Temperature and humidity (authenticated and encrypted)")
+ax_temp.set_title(f"Temperature and humidity (security mode: {SECURITY_MODE.upper()})")
 ax_temp.set_ylabel("Temperature (°C)")
 ax_hum.set_ylabel("Humidity (%)")
 ax_hum.set_xlabel("Time (s)")
@@ -152,21 +249,32 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, msg):
-    text = verify_and_decrypt(msg.topic, msg.payload)
-    if text is not None:
+    try:
+        text = verify_and_decrypt(msg.topic, msg.payload)
+        if text is None:
+            return
+
         if msg.topic in BUTTON_TOPICS:
+            if text not in ("0", "1"):
+                print(f"REJECTED: invalid button value on {msg.topic}")
+                return
             # Le serveur retransmet la commande à l'autre ESP32
             sender = msg.topic.split("/")[1]
             target = PEER[sender]
             led_topic = f"esp32/{target}/led"
             client.publish(led_topic, encrypt_and_sign(target, led_topic, text))
             print(f"Button {text} : {sender} -> {target}")
-        else:
+        elif msg.topic in SENSOR_TOPICS:
+            value = float(text)
             elapsed_time = time.monotonic() - start_time
 
             # Transfert de la mesure vers le thread principal
-            data_queue.put((msg.topic, elapsed_time, float(text)))
-            print(f"{msg.topic} : {elapsed_time:.1f}s : {float(text):.2f}")
+            data_queue.put((msg.topic, elapsed_time, value))
+            print(f"{msg.topic} : {elapsed_time:.1f}s : {value:.2f}")
+    except ValueError:
+        print(f"REJECTED: invalid value on {msg.topic}")
+    except Exception as error:
+        print(f"ERROR while handling {msg.topic}: {error!r}")
 
 
 # ---------- MQTT CLIENT ----------
