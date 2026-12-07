@@ -21,6 +21,9 @@ python key_manager.py --provision esp32-b --out esp32-b_keys.json
 - Show that everything is readable
 - Replay a captured message and show that the server accepts it
 ```mosquitto_pub -h localhost -t esp32/esp32-a/temperature -m "plaintext" ```
+
+(for me, it works with .\mosquitto_pub.exe -h localhost -t "esp32/esp32-a/temperature" -m "plaintext")
+
 ### Integrity protection
 - Run with mode = counter
 - Show that replay attacks don't work anymore

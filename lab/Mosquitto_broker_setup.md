@@ -26,7 +26,7 @@ To subscribe to the topic :
 .\mosquitto_sub.exe -h localhost -t "esp32/esp32-a/#" -v 
 
 To publish a message to the topic
-.\mosquitto_pub.exe -h localhost -t "esp32/esp32-a/command" -m "message that we want to send" 
+.\mosquitto_pub.exe -h localhost -t "esp32/esp32-a/command" -m "message" that we want to send" 
 
 
 

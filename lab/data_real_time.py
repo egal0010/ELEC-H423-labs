@@ -291,6 +291,7 @@ plt.show(block=False)
 
 # ---------- MAIN LOOP ----------
 WINDOW_SIZE = 40
+TIMEOUT = 10
 
 try:
     while plt.fignum_exists(figure.number):
@@ -302,6 +303,15 @@ try:
             except Empty:
                 break
 
+            # Insert a gap if the previous measurement has expired
+            if x_data[topic]:
+                last_time = x_data[topic][-1]
+
+                if elapsed_time - last_time >= TIMEOUT:
+                    x_data[topic].append(last_time + TIMEOUT)
+                    y_data[topic].append(float("nan"))
+
+            # Store the new measurement
             x_data[topic].append(elapsed_time)
             y_data[topic].append(value)
 
@@ -313,9 +323,16 @@ try:
 
         for topic in SENSOR_TOPICS:
             if y_data[topic]:
-                # Maintien de la dernière mesure jusqu'à la réception de la suivante
-                x_plot = x_data[topic] + [current_time]
-                y_plot = y_data[topic] + [y_data[topic][-1]]
+                # Maintien de la dernière mesure pendant 10 secondes si aucune nouvelle mesure n'est reçue, après, on met NaN 
+                last_time = x_data[topic][-1]
+                last_value = y_data[topic][-1]
+
+                if current_time - last_time >= TIMEOUT:
+                    x_plot = x_data[topic] + [last_time + TIMEOUT, current_time]
+                    y_plot = y_data[topic] + [float("nan"), float("nan")]
+                else:
+                    x_plot = x_data[topic] + [current_time]
+                    y_plot = y_data[topic] + [last_value]
 
                 # Conservation des points pertinents pour la fenêtre,
                 # y compris la dernière mesure précédant son début
