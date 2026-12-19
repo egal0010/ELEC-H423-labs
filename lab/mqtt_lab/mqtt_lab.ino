@@ -5,7 +5,9 @@
 #include <mbedtls/aes.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/md.h>
+#include <esp_system.h>
 
+bool verifyFirmwareSignature();
 // ---------- Security mode ----------
 // Must match SECURITY_MODE in the Python server ("none" / "counter" / "hmac" / "secure").
 // Change it, then reflash BOTH ESP32s.
@@ -79,6 +81,26 @@ uint32_t txCounter = 0;
 uint32_t txReserved = 0;
 uint32_t rxCounter = 0;
 
+void setup() {
+    Serial.begin(9600);
+
+    if (!verifyFirmwareSignature()) {
+        Serial.println("SECURE BOOT: Verification failed!");
+        while (true) {delay(1000);}
+    }
+    Serial.println("SECURE BOOT: Firmware verified!");
+    pinMode(ledPin, OUTPUT);
+    pinMode(buttonPin, INPUT_PULLDOWN);
+    buildIdentity();WiFi.mode(WIFI_STA);          // Mode station
+    WiFi.setAutoReconnect(true);  // Reconnexion automatique en cas de perte du Wi-Fi
+    WiFi.begin(wifiSsid, wifiPassword);
+    loadOrCreateKeys();
+    loadCounters();
+    mqtt.setServer(brokerIp, 1883);
+    mqtt.setBufferSize(512);
+    mqtt.setCallback(callback);
+    Serial.println("Connexion au Wi-Fi...");
+}
 // ---------- Timing / button ----------
 unsigned long lastMqttAttempt = 0;
 unsigned long lastReading = 0;
@@ -518,26 +540,7 @@ void callback(char *topic, byte *payload, unsigned int length) {
   digitalWrite(ledPin, plain[0] == '1' ? HIGH : LOW);
 }
 
-void setup() {
-  Serial.begin(9600);
 
-  pinMode(ledPin, OUTPUT);
-  pinMode(buttonPin, INPUT_PULLDOWN);
-
-  buildIdentity();
-
-  WiFi.mode(WIFI_STA);          // Mode station
-  WiFi.setAutoReconnect(true);  // Reconnexion automatique en cas de perte du Wi-Fi
-  WiFi.begin(wifiSsid, wifiPassword);
-
-  loadOrCreateKeys();
-  loadCounters();
-
-  mqtt.setServer(brokerIp, 1883);
-  mqtt.setBufferSize(512);
-  mqtt.setCallback(callback);
-  Serial.println("Connexion au Wi-Fi...");
-}
 
 void loop() {
   if (WiFi.status() != WL_CONNECTED) {
