@@ -78,6 +78,20 @@ def derive_device_keys(master_key: bytes, device_id: str) -> tuple[bytes, bytes]
     )
     return device_key_material[:16], device_key_material[16:]
 
+def derive_firmware_key(master_key: bytes) -> bytes:
+    """
+    Derive one project-wide HMAC-SHA256 key for firmware authentication.
+
+    This key is separate from the per-device MQTT keys.
+    Both ESP32s use the same firmware key because they run the same firmware.
+    """
+    return HKDF(
+        master=master_key,
+        key_len=32,
+        salt=b"ELECH423",
+        hashmod=SHA256,
+        context=FIRMWARE_INFO,
+    )
 
 def write_device_provisioning_file(master_key: bytes, device_id: str, output_path: Path) -> None:
     """Write a manufacturing/provisioning file containing only this device's keys."""
