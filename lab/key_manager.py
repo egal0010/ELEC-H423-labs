@@ -9,6 +9,7 @@ from Crypto.Protocol.KDF import HKDF
 
 DEFAULT_MASTER_FILE = Path(__file__).with_name("master_key.json")
 PROTOCOL_INFO = b"ELECH423/ESP32-MQTT/device-keys/v1"
+FIRMWARE_INFO = b"ELECH423/ESP32-firmware-auth/v1"
 
 
 def create_master_key(path: Path) -> None:
