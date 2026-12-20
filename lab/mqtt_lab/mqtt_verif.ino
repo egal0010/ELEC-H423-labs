@@ -2,6 +2,8 @@
 #include <esp_partition.h>
 #include <mbedtls/md.h>
 #include "firmware_signature.h"
+#include <string.h>
+#include <stddef.h>
 
 static bool fwEqual(const uint8_t *a, const uint8_t *b, size_t n) {
   uint8_t diff = 0;
