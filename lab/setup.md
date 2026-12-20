@@ -34,3 +34,29 @@ python key_manager.py --provision esp32-b --out esp32-b_keys.json
 - Show that the payload modification don't work anymore but that you can still read the payloads
 - Run with mode = secure
 - Show that you can't even read the payloads anymore
+
+## Firmware authentication (bonus)
+The project also includes firmware authentication using HMAC-SHA256 to simulate secure boot without physical or irreversible modifications to the firmware.
+Generate the firmware key
+```
+python3 sign_firmware.py --emit-header
+```
+Copy the generated FW_HMAC_KEY[32] declaration into firmware_signature.h, replacing the zero-filled placeholder.
+Compile and generate the authentication file
+Compile the Arduino sketch (mqtt_lab.ino).
+Locate the resulting application .bin file.
+Generate the detached authentication file:
+```
+python3 sign_firmware.py mqtt_lab.ino.bin fw.sig --version 1
+```
+Replace mqtt_lab.ino.bin with the actual application binary filename.
+
+## Flashing
+Flash the application firmware normally.
+Write fw.sig to the beginning of the designated SPIFFS data partition.
+Check the partition table and address before flashing. The partition is used as raw storage, not as a SPIFFS filesystem.
+Every time the application firmware changes, generate a new fw.sig.
+
+## Testing
+Boot with the matching firmware and fw.sig: verification should succeed.
+Flash a different valid firmware without generating a matching fw.sig: verification should fail and halt the application.
