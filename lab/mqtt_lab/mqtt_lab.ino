@@ -6,6 +6,7 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/md.h>
 #include <esp_system.h>
+#include "firmware_signature.h"
 
 bool verifyFirmwareSignature();
 // ---------- Security mode ----------

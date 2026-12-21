@@ -1,7 +1,6 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <mbedtls/md.h>
-#include "firmware_signature.h"
 #include <string.h>
 #include <stddef.h>
 
