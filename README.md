@@ -1,43 +1,43 @@
 # ELEC-H423-labs
 
-Ce dépôt contient le laboratoire ELEC-H423 sur la sécurisation des communications MQTT entre deux cartes ESP32.
+This repository contains the ELEC-H423 lab on securing MQTT communication between two ESP32 boards.
 
-Le système rassemble les relevés de température et d’humidité, affiche les données sur un ordinateur et transmet les appuis de bouton d’une carte à la LED de l’autre. Il permet également de comparer plusieurs niveaux de sécurité des messages MQTT et de tester l’authentification du firmware au démarrage.
+The system collects temperature and humidity readings, displays the data on a computer, and relays button presses from one board to the other board's LED. It also allows several MQTT message-security modes to be compared and tests firmware authentication at startup.
 
-## Où trouver les informations
+## Where to find information
 
-| Ressource | Contenu |
+| Resource | Contents |
 |---|---|
-| [`lab/setup.md`](lab/setup.md) | Guide complet d’installation, de configuration, d’exécution et de démonstration |
-| [`lab/results_secure_boot.md`](lab/results_secure_boot.md) | Résultats expérimentaux de l’authentification du firmware : essais, commandes et sorties série |
-| [`lab/mqtt_lab/mqtt_lab.ino`](lab/mqtt_lab/mqtt_lab.ino) | Firmware principal des deux ESP32 : Wi-Fi, MQTT, capteur DHT11, bouton, LED et modes de sécurité |
-| [`lab/mqtt_lab/mqtt_verif.ino`](lab/mqtt_lab/mqtt_verif.ino) | Vérification logicielle du firmware au démarrage |
-| [`lab/mqtt_lab/firmware_signature.h`](lab/mqtt_lab/firmware_signature.h) | Clé de signature du firmware et politique d’application du contrôle |
-| [`lab/data_real_time.py`](lab/data_real_time.py) | Serveur Python : réception MQTT, graphiques en temps réel et relais des boutons vers les LEDs |
-| [`lab/key_manager.py`](lab/key_manager.py) | Génération des clés maîtresse, AES, HMAC et dérivation des clés |
-| [`lab/sign_firmware.py`](lab/sign_firmware.py) | Création de la signature `fw.sig` du binaire ESP32 |
-| [`lab/requirements.txt`](lab/requirements.txt) | Dépendances Python du laboratoire |
+| [`lab/setup.md`](lab/setup.md) | Complete installation, configuration, execution, and demonstration guide |
+| [`lab/results_secure_boot.md`](lab/results_secure_boot.md) | Experimental results for firmware authentication: trials, commands, and serial output |
+| [`lab/mqtt_lab/mqtt_lab.ino`](lab/mqtt_lab/mqtt_lab.ino) | Main firmware for both ESP32 boards: Wi-Fi, MQTT, DHT11 sensor, button, LED, and security modes |
+| [`lab/mqtt_lab/mqtt_verif.ino`](lab/mqtt_lab/mqtt_verif.ino) | Software-based firmware verification at startup |
+| [`lab/mqtt_lab/firmware_signature.h`](lab/mqtt_lab/firmware_signature.h) | Firmware signing key and verification policy |
+| [`lab/data_real_time.py`](lab/data_real_time.py) | Python server: MQTT reception, real-time plots, and button-to-LED relay |
+| [`lab/key_manager.py`](lab/key_manager.py) | Generation of master, AES, and HMAC keys and key derivation |
+| [`lab/sign_firmware.py`](lab/sign_firmware.py) | Creation of the ESP32 binary's `fw.sig` signature |
+| [`lab/requirements.txt`](lab/requirements.txt) | Python dependencies for the lab |
 
-## Contenu du laboratoire
+## Lab content
 
-- Matériel requis : deux ESP32, deux DHT11, deux boutons poussoirs et deux LEDs.
-- Installation du broker Mosquitto sur Windows, Linux ou macOS.
-- Génération et installation des clés utilisées par les cartes et le serveur.
-- Compilation, signature et programmation du firmware sur chaque carte.
-- Lancement du serveur Python et capture du trafic MQTT avec Wireshark.
-- Comparaison des quatre modes de sécurité : `NONE`, `COUNTER`, `HMAC` et `SECURE`.
-- Test logiciel de l’authentification du firmware avant la connexion Wi-Fi/MQTT.
+- Required hardware: two ESP32 boards, two DHT11 sensors, two push buttons, and two LEDs.
+- Mosquitto broker setup on Windows, Linux, or macOS.
+- Key generation and installation on the boards and server.
+- Firmware compilation, signing, and flashing on each board.
+- Python server startup and MQTT traffic capture with Wireshark.
+- Comparison of four security modes: `NONE`, `COUNTER`, `HMAC`, and `SECURE`.
+- Software test of firmware authentication before Wi-Fi and MQTT initialization.
 
-## Démarrer rapidement
+## Quick start
 
-Le guide pas à pas se trouve dans [`lab/setup.md`](lab/setup.md). Il contient notamment :
+The step-by-step guide is [`lab/setup.md`](lab/setup.md). It includes:
 
-- les exigences matérielles et logicielles dans les sections **Requirements** et **Hardware** ;
-- l’installation du broker Mosquitto dans **Mosquitto broker setup** ;
-- la préparation des clés et du firmware dans **Python setup and key generation** et **Configure, build, sign and flash each ESP32** ;
-- le lancement du système dans **Run the system** ;
-- les démonstrations des modes MQTT dans **Demonstration of the security modes** ;
-- la démonstration du contrôle du firmware dans **Demonstration of firmware authentication** ;
-- les problèmes fréquents dans **Troubleshooting**.
+- hardware and software requirements in **Requirements** and **Hardware**;
+- Mosquitto broker installation in **Mosquitto broker setup**;
+- key and firmware preparation in **Python setup and key generation** and **Configure, build, sign and flash each ESP32**;
+- system startup in **Run the system**;
+- MQTT mode demonstrations in **Demonstration of the security modes**;
+- firmware verification demonstrations in **Demonstration of firmware authentication**;
+- common problems in **Troubleshooting**.
 
-> **Avertissement :** les fichiers `master_key.json`, `*_keys.json`, `*_counter.txt` et `fw.sig` sont générés localement et ne doivent pas être publiés ni utilisés hors d’un environnement de laboratoire.
+> **Warning:** The `master_key.json`, `*_keys.json`, `*_counter.txt`, and `fw.sig` files are generated locally and must not be published or used outside a lab environment.
