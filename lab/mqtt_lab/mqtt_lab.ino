@@ -92,7 +92,8 @@ void setup() {
     Serial.println("SECURE BOOT: Firmware verified!");
     pinMode(ledPin, OUTPUT);
     pinMode(buttonPin, INPUT_PULLDOWN);
-    buildIdentity();WiFi.mode(WIFI_STA);          // Mode station
+    buildIdentity();
+    WiFi.mode(WIFI_STA);          // Mode station
     WiFi.setAutoReconnect(true);  // Reconnexion automatique en cas de perte du Wi-Fi
     WiFi.begin(wifiSsid, wifiPassword);
     loadOrCreateKeys();
