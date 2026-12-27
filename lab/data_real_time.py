@@ -51,6 +51,9 @@ BUTTON_TOPICS = [f"esp32/{device}/button" for device in DEVICES]
 AES_KEY = {}
 HMAC_KEY = {}
 
+# Each ESP32 has its own AES and HMAC keys.
+# The server loads the corresponding key file so that it can authenticate messages from, and send protected messages to, each device.
+# These files are only required in HMAC and SECURE modes.
 if USES_HMAC:
     for device in DEVICES:
         with open(Path(__file__).with_name(f"{device}_keys.json"), "r", encoding="utf-8") as file:
@@ -62,6 +65,9 @@ if USES_HMAC:
 
 
 # ---------- COUNTERS (persistent, only used when the mode needs them) ----------
+# The server stores counters in files so that replay protection continues to work after the Python program is restarted
+# "last" is the last accepted counter received from a device
+# "sent" is the last counter used for messages sent to that device
 def load_counter(device, name):
     file = Path(__file__).with_name(f"{device}_{name}_counter.txt")
     if file.exists():
@@ -89,7 +95,7 @@ def parse_counter(text):
 
 
 
-
+# Only persist the counter after all applicable checks have succeeded.
 def accept_counter(device, counter):
     last_counter[device] = counter
     Path(__file__).with_name(f"{device}_last_counter.txt").write_text(str(counter))
@@ -138,7 +144,7 @@ def verify_and_decrypt(topic, payload):
             counter = parse_counter(fields[0])
             plaintext = fields[1]
             received_tag = base64.b64decode(fields[2], validate=True)
-
+            # Recalculate the tag using the received message fields
             expected_tag = compute_tag(device, DEVICE_TO_SERVER, topic, counter, plaintext)
             if not hmac.compare_digest(received_tag, expected_tag):
                 print(f"REJECTED: invalid HMAC from {device}")
