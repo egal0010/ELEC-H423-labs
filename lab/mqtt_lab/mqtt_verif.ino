@@ -4,6 +4,13 @@
 #include <string.h>
 #include <stddef.h>
 
+// Software-level "secure boot": authenticates the running application image
+// against a detached HMAC (fw.sig) before setup() continues.
+// Steps: key provisioned? -> locate app + signature partitions -> read fw.sig ->
+//        sanity-check metadata -> HMAC(key, metadata || image) -> constant-time compare.
+// fw.sig lives in the unused SPIFFS partition so it stays OUTSIDE the authenticated bytes.
+// Not hardware-enforced: this code and its key are part of the image they verify.
+
 static bool fwEqual(const uint8_t *a, const uint8_t *b, size_t n) {
   uint8_t diff = 0;
   for (size_t i = 0; i < n; i++) diff |= a[i] ^ b[i];
