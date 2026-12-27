@@ -1,116 +1,270 @@
-# Firmware authentication on the ESP32
+# ELEC-H423 — Securing MQTT communication on two ESP32 boards
 
-The experiment tested whether `esp32-b` could detect a firmware change before connecting to the MQTT broker. Two trials compared the original application with a modified build while keeping the authentication file (`fw.sig`) unchanged.
+Two ESP32 boards publish DHT11 temperature/humidity readings to a laptop over MQTT. The laptop runs a Mosquitto broker and a Python server that plots the data and relays each board's button to the other board's LED. The project compares four message-security modes (`NONE`, `COUNTER`, `HMAC`, `SECURE`) and adds a firmware-authentication check at boot (a software simulation of secure boot).
 
-## Experimental setup
+> **Lab use only.** The broker allows anonymous access, and keys are compiled into the firmware. Never commit or submit `master_key.json`, `*_keys.json`, `*_counter.txt` or `fw.sig`.
 
-The Arduino IDE compiled `mqtt_lab.ino` and uploaded the application to an ESP32 connected over `COM5`. The [firmware signing script](lab/sign_firmware.py) generated `fw.sig` from the same `mqtt_lab.ino.bin` file, using firmware version `1`. The file contained 12 bytes of metadata and a 32-byte HMAC-SHA256 tag.
+## Contents
 
-At startup, [`mqtt_verif.ino`](lab/mqtt_lab/mqtt_verif.ino) computed a tag over the stored metadata and the application bytes read from flash. It then compared this tag with the one in `fw.sig`. With `FW_ENFORCE` set to `1`, the sketch could proceed to Wi-Fi initialization only if the tags matched.
+1. [Repository layout](#1-repository-layout)
+2. [Requirements](#2-requirements)
+3. [Hardware](#3-hardware)
+4. [Mosquitto broker setup](#4-mosquitto-broker-setup)
+5. [Python setup and key generation](#5-python-setup-and-key-generation)
+6. [Configure, build, sign and flash each ESP32](#6-configure-build-sign-and-flash-each-esp32)
+7. [Run the system](#7-run-the-system)
+8. [Demonstration of the security modes](#8-demonstration-of-the-security-modes)
+9. [Demonstration of firmware authentication](#9-demonstration-of-firmware-authentication)
+10. [Troubleshooting](#10-troubleshooting)
 
-The Arduino Serial Monitor was closed to release `COM5`. The following PowerShell variables were used to run `esptool` 5.3.1 from the `lab` directory.
+---
+
+## 1. Repository layout
+
+```
+lab/
+├── data_real_time.py        Python server: MQTT subscriber, live plots, LED relay
+├── key_manager.py           Master key + HKDF derivation of device and firmware keys
+├── sign_firmware.py         Creates fw.sig (HMAC of the application image)
+├── requirements.txt
+└── mqtt_lab/                Arduino sketch folder (the folder name must match mqtt_lab.ino)
+    ├── mqtt_lab.ino         Main firmware: Wi-Fi, MQTT, sensors, security modes
+    ├── mqtt_verif.ino       Firmware check performed at boot
+    └── firmware_signature.h Firmware key and verification policy
+```
+
+Run every command in this document from the `lab/` folder unless stated otherwise. Generated key and counter files are written next to the scripts.
+
+## 2. Requirements
+
+**Laptop**
+
+- Python 3.9 or newer, with the packages from `requirements.txt` (`paho-mqtt` 2.x, `matplotlib`, `pycryptodome`). On Linux, matplotlib also needs `python3-tk`.
+- [Mosquitto](https://mosquitto.org/download/) (broker and command-line clients).
+- [Wireshark](https://www.wireshark.org/) for the traffic-capture demonstrations.
+- [Arduino IDE](https://www.arduino.cc/en/software) with the **esp32 board package by Espressif** (tested with a 3.x release, which bundles esptool 5.x) and the libraries **DHT11** and **PubSubClient** (Library Manager).
+
+**Network**
+
+- The laptop and both ESP32 boards must be on the same **2.4 GHz** Wi-Fi network (ESP32 does not support 5 GHz), without client isolation. A phone hotspot or home router works; some campus networks block device-to-device traffic.
+
+## 3. Hardware
+
+For each of the two boards:
+
+| Component | ESP32 pin | Notes |
+|---|---|---|
+| DHT11 data | GPIO 26 | About 5 kΩ pull-up to 3.3 V |
+| Push button | GPIO 27 | Internal pull-down enabled in firmware |
+| LED | GPIO 33 | With a series resistor |
+
+## 4. Mosquitto broker setup
+
+### Windows
+
+**4.1 Allow remote connections.** Mosquitto 2.x only accepts local connections by default. Open `mosquitto.conf` (in `C:\Program Files\Mosquitto`) **as administrator**: search for "Notepad" in the Start menu and press **Ctrl+Shift+Enter**, then open the file. Add these two lines at the end and save:
+
+```
+listener 1883
+allow_anonymous true
+```
+
+**4.2 Open the firewall.** Either use the graphical interface: *Windows Defender Firewall with Advanced Security* → *Inbound Rules* → *New Rule* → *Port* → *TCP* → *Specific local ports: 1883* → *Allow the connection* (tick every network profile you use; home Wi-Fi is often classified as "Public"). Or run once in an administrator PowerShell:
 
 ```powershell
-$port = "COM5"
-$esp = "$env:LOCALAPPDATA\Arduino15\packages\esp32\tools\esptool_py\5.3.1\esptool.exe"
-$build = "$env:LOCALAPPDATA\arduino\sketches\86EF9EA28BB53522843F2C46A536E317"
+netsh advfirewall firewall add rule name="Mosquitto MQTT 1883" dir=in action=allow protocol=TCP localport=1883
 ```
 
-## Verification of the partition table and application
-
-Before the first trial, `esptool` compared the partition table at `0x8000` and the application at `0x10000` with the corresponding Arduino build files. This established which application was on the board when the signature was written.
+**4.3 Restart the broker** (administrator PowerShell) so it reads the new configuration:
 
 ```powershell
-& $esp --chip esp32 --port $port verify-flash 0x8000 "$build\mqtt_lab.ino.partitions.bin" 0x10000 "$build\mqtt_lab.ino.bin"
+net stop mosquitto
+net start mosquitto
 ```
 
-## Signature storage in flash
+To see every connection in a console instead, stop the service and run `.\mosquitto.exe -c mosquitto.conf -v` from `C:\Program Files\Mosquitto`.
 
-The `spiffs` entry in `partitions.csv` placed the start of the data partition at `0x290000`. The sketch used this partition as raw storage and read the first 44 bytes directly. The following command erased the first 4 KB sector and wrote `fw.sig` at that address.
+**4.4 Test the broker.** Open an administrator PowerShell, `cd "C:\Program Files\Mosquitto"` (or add that folder to your `PATH` to drop the `.\` prefix), and use two windows:
 
 ```powershell
-& $esp --chip esp32 --port $port write-flash 0x290000 .\fw.sig
+# Window 1: listen to everything the project uses
+.\mosquitto_sub.exe -h localhost -t "esp32/#" -v
+
+# Window 2: publish a test message; it must appear in window 1
+.\mosquitto_pub.exe -h localhost -t "esp32/test" -m "hello"
 ```
 
-## Trial 1 — Original firmware and matching signature
+**4.5 Find the laptop's IP address.** Run `ipconfig` and note the IPv4 address of the Wi-Fi adapter. It goes into the firmware (`brokerIp`) in step 6.
 
-### Partition table and application (`verify-flash`)
+### Linux / macOS
 
-Both checks returned `Verification successful (digest matched).` The 3,072-byte partition table and the 924,448-byte application in flash matched the local build files.
+- Linux: `sudo apt install mosquitto mosquitto-clients`, create `/etc/mosquitto/conf.d/lab.conf` containing the two lines from 4.1, then `sudo systemctl restart mosquitto`. If `ufw` is active: `sudo ufw allow 1883/tcp`.
+- macOS: `brew install mosquitto`, add the two lines to the `mosquitto.conf` shown by `brew info mosquitto`, then `brew services restart mosquitto`.
+- Use `mosquitto_sub` / `mosquitto_pub` without the `.\` prefix, and `ip a` / `ifconfig` to find the IP address.
 
-```text
-esptool v5.3.1
-Connected to ESP32 on COM5:
-Chip type:          ESP32-D0WD-V3 (revision v3.0)
-Features:           Wi-Fi, BT, Dual Core + LP Core, 240MHz, Vref calibration in eFuse, Coding Scheme None
-Crystal frequency:  40MHz
-MAC:                34:86:5d:fc:67:24
+## 5. Python setup and key generation
 
-Stub flasher running.
+```
+pip install -r requirements.txt
 
-Configuring flash size...
-Verifying 0xc00 (3072) bytes at 0x00008000 in flash against 'C:\Users\skayf\AppData\Local\arduino\sketches\86EF9EA28BB53522843F2C46A536E317\mqtt_lab.ino.partitions.bin'...
-Verification successful (digest matched).
-Verifying 0xe1b20 (924448) bytes at 0x00010000 in flash against 'C:\Users\skayf\AppData\Local\arduino\sketches\86EF9EA28BB53522843F2C46A536E317\mqtt_lab.ino.bin'...
-Verification successful (digest matched).
-
-Hard resetting via RTS pin...
+python key_manager.py --init-master-key
+python key_manager.py --provision esp32-a --out esp32-a_keys.json
+python key_manager.py --provision esp32-b --out esp32-b_keys.json
+python sign_firmware.py --emit-header
 ```
 
-### Signature upload (`write-flash`)
+- `master_key.json` is the 256-bit master key. It stays on the laptop and is never copied to a board. The script refuses to overwrite existing key files.
+- Each `esp32-x_keys.json` contains that board's AES-128 key and HMAC-SHA256 key (Base64). The server reads these files in `HMAC` and `SECURE` modes; they must stay next to `data_real_time.py`.
+- `sign_firmware.py --emit-header` prints a `FW_HMAC_KEY[32]` declaration: the firmware-authentication key, derived from the same master key but cryptographically separated from the MQTT keys.
 
-`esptool` wrote all 44 bytes in 1.5 seconds and verified that the stored bytes matched `fw.sig`. The sketch performed the HMAC check separately after reset.
+## 6. Configure, build, sign and flash each ESP32
 
-```text
-esptool v5.3.1
-Connected to ESP32 on COM5:
-Chip type:          ESP32-D0WD-V3 (revision v3.0)
-Features:           Wi-Fi, BT, Dual Core + LP Core, 240MHz, Vref calibration in eFuse, Coding Scheme None
-Warning: Detected crystal freq 41.01 MHz is quite different to normalized freq 40 MHz. Unsupported crystal in use?
-Crystal frequency:  40MHz
-MAC:                34:86:5d:fc:67:24
+Both boards run the same code with different settings, so **steps 6.1 to 6.5 are done once per board** (each board gets its own build and its own `fw.sig`). Start with `esp32-a`.
 
-Stub flasher running.
+**6.1 Edit the sketch** (`mqtt_lab/mqtt_lab.ino`):
 
-Configuring flash size...
-Flash will be erased from 0x00290000 to 0x00290fff...
-Note: Cannot compress file '.\fw.sig' more than the original size, will flash uncompressed. Compressed size 55 bytes >= uncompressed 44 bytes.
-Wrote 44 bytes at 0x00290000 in 1.5 seconds (0.2 kbit/s).
-Hash of data verified.
+- `DEVICE_ID`: `"esp32-a"` or `"esp32-b"`.
+- `wifiSsid`, `wifiPassword`, `brokerIp` (the laptop IP from step 4.5).
+- `PROVISION_AES_B64` and `PROVISION_HMAC_B64`: copy `aes_key_b64` and `hmac_key_b64` from **that board's** `esp32-x_keys.json`.
+- Security mode (default `MODE_SECURE`). To select another mode, add one line above the `#ifndef SECURITY_MODE` line: `#define SECURITY_MODE MODE_HMAC` (or `MODE_NONE`, `MODE_COUNTER`). It must match `--mode` on the server (step 7).
 
-Hard resetting via RTS pin...
+**6.2 Edit `mqtt_lab/firmware_signature.h`:** replace the all-zero `FW_HMAC_KEY` placeholder with the declaration printed by `python sign_firmware.py --emit-header`. The same key is used for both boards.
+
+**6.3 Arduino IDE settings** (*Tools* menu):
+
+- Board: **ESP32 Dev Module**.
+- Partition Scheme: **Default 4MB with spiffs**. The firmware reads `fw.sig` from the `spiffs` partition.
+- Erase All Flash Before Sketch Upload: **Disabled** (otherwise `fw.sig`, the keys and the counters are wiped on every upload).
+- Serial Monitor baud rate: **9600**.
+
+**6.4 Compile and upload** the sketch (*Upload*). On the very first upload the board will print `SECURE BOOT: Verification failed!` and halt, because `fw.sig` does not exist yet. This is expected.
+
+**6.5 Sign and flash `fw.sig`.**
+
+1. Locate the compiled **application** binary `mqtt_lab.ino.bin` (not the `.merged.bin`/bootloader one). With Arduino IDE 2 it is in the build folder, for example `%LOCALAPPDATA%\arduino\sketches\<hash>\mqtt_lab.ino.bin` on Windows, or use *Sketch → Export Compiled Binary*.
+2. Generate the authentication file:
+
+   ```
+   python sign_firmware.py mqtt_lab.ino.bin fw.sig --version 1
+   ```
+
+   (Pass the full path to the `.bin`. Use a different output name per board, e.g. `fw_a.sig` and `fw_b.sig`.)
+3. Close the Arduino Serial Monitor (it holds the COM port), then write the file to the start of the `spiffs` partition. The default scheme places it at `0x290000`; the board prints the exact address at boot (`signature partition at 0x...`).
+
+   ```
+   esptool --chip esp32 --port COM5 write-flash 0x290000 fw.sig
+   ```
+
+   `esptool` is bundled with the ESP32 package (Windows: `%LOCALAPPDATA%\Arduino15\packages\esp32\tools\esptool_py\<version>\esptool.exe`) or can be installed with `pip install esptool`. Use your own port (`COMx`, `/dev/ttyUSB0`...). Older esptool versions spell the command `write_flash`.
+4. Reset the board. The Serial Monitor must show `SECURE BOOT: Firmware verified!`, followed by the connection to Wi-Fi and the broker.
+
+**6.6 Repeat 6.1 to 6.5 for the second board** (change `DEVICE_ID` and the two provisioning keys, rebuild, sign, flash).
+
+> **Important:** `fw.sig` authenticates one exact binary. After **any** change to the sketch or its header (including a mode change, a key, or the Wi-Fi settings) you must recompile, re-sign and re-flash `fw.sig`, or the board will halt with `tag MISMATCH`.
+>
+> To switch modes for the demonstrations in section 8 without re-signing each time, set `#define FW_ENFORCE 0` in `firmware_signature.h`. The check still runs and prints its result but no longer halts the board. Set it back to `1` and re-sign for the firmware demonstration in section 9.
+
+## 7. Run the system
+
+1. Make sure the Mosquitto broker is running (step 4).
+2. Start the server, using the same mode as the firmware:
+
+   ```
+   python data_real_time.py --mode secure
+   ```
+
+   Allowed modes: `none`, `counter`, `hmac`, `secure` (default `secure`; the `SECURITY_MODE` environment variable is also read).
+3. Power the boards. A plot window opens with one temperature and one humidity trace per board, updated every 5 seconds. Pressing the button on one board switches the LED on the other.
+
+Expected server output:
+
+```
+Security mode: SECURE
+Subscribed to esp32/esp32-a/temperature
+...
+esp32/esp32-a/temperature : 12.3s : 21.00
+Button 1 : esp32-a -> esp32-b
 ```
 
-### Serial Monitor after reset
+Invalid messages are printed as `REJECTED: ...` and never stop the server.
 
-The Serial Monitor was reopened at **9600 baud** and the ESP32 was reset. The sketch **accepted the original firmware in 215 ms**. It then connected to the MQTT broker and reported a new DHT11 reading.
+## 8. Demonstration of the security modes
 
-```text
-21:11:57.966 -> [...]BOOT: verifying application image...
-21:11:58.400 ->   running app at 0x010000, signature partition at 0x290000
-21:11:58.545 ->   image: 924448 bytes, version 1
-21:11:58.609 ->   verification took 215 ms
-21:11:58.609 -> SECURE BOOT: Firmware verified!
-21:11:58.641 -> Device ID: esp32-b
-21:11:58.674 -> Security mode: SECURE
-21:11:58.785 -> Provisioned keys match NVS
-21:11:58.817 -> Counters : TX starts after 4500, RX last accepted 0
-21:11:58.849 -> Connexion au Wi-Fi...
-21:12:03.324 -> Connecte au broker MQTT
-21:12:03.827 -> DHT11 : 20 C, 64 %
+Both boards, the firmware and the server must use the **same mode**. Change the mode in the firmware (step 6.1), reflash the board (with `FW_ENFORCE 0` or a new `fw.sig`), and restart the server with the matching `--mode`.
+
+**Capturing traffic with Wireshark.** Capture on the laptop's **Wi-Fi adapter** (that is where the ESP32 traffic passes) with the display filter `tcp.port == 1883`. Use *Follow → TCP Stream*, or inspect the payload of the MQTT *Publish Message* packets. Messages sent with `mosquitto_pub` from the laptop travel over the loopback interface (Npcap Loopback Adapter) instead.
+
+**Injecting messages.** Use `mosquitto_pub` (PowerShell: `.\mosquitto_pub.exe` from the Mosquitto folder). Keep the quotes. `N` is the last counter accepted from `esp32-a`: read it from the payload of a captured message, or from `esp32-a_last_counter.txt` next to the server. Each board sends about two messages every 5 seconds, so inject quickly and with a small increment (`N+1`); a counter far ahead of the board's own makes the server reject the real board until it catches up.
+
+### 8.1 `NONE`: readable payloads and successful replay
+
+- Server: `--mode none`. Wireshark shows the payload in clear text, for example `esp32/esp32-a/temperature` with payload `23`.
+- Replay or forge a message; the server accepts it and the value appears on the plot:
+
+  ```
+  mosquitto_pub -h localhost -t "esp32/esp32-a/temperature" -m "23"
+  ```
+
+- The same works for the button: `-t "esp32/esp32-a/button" -m "1"` switches the LED of `esp32-b` on without anyone pressing a button.
+
+### 8.2 `COUNTER`: replay rejected, tampering still possible
+
+- Server: `--mode counter`. Payloads look like `42|23` (counter, value).
+- Replay a captured message unchanged (`-m "42|23"`): the server prints `REJECTED: replayed counter`.
+- Modify the value **and** increase the counter; the server accepts it, because the counter is not authenticated:
+
+  ```
+  mosquitto_pub -h localhost -t "esp32/esp32-a/temperature" -m "43|99"
+  ```
+
+### 8.3 `HMAC`: tampering rejected, payload still readable
+
+- Server: `--mode hmac`. Payloads look like `42|23|<Base64 tag>`; the value is still readable in Wireshark.
+- Replaying a captured message is rejected (replayed counter).
+- Changing the value, even with a higher counter and the old tag, is rejected: `REJECTED: invalid HMAC`.
+
+  ```
+  mosquitto_pub -h localhost -t "esp32/esp32-a/temperature" -m "43|99|<tag copied from a captured message>"
+  ```
+
+### 8.4 `SECURE`: encrypted payloads
+
+- Server: `--mode secure` (default). Payloads look like `42|<IV>|<ciphertext>|<tag>` (Base64); the value cannot be read in Wireshark.
+- Replay of a captured message: rejected (replayed counter).
+- Change one character of the ciphertext or the tag: rejected (`invalid HMAC`), and the message is never decrypted.
+
+## 9. Demonstration of firmware authentication
+
+Prerequisite: the board is flashed with a build and its matching `fw.sig` (step 6), with `FW_ENFORCE 1`. Open the Serial Monitor at 9600 baud and reset the board.
+
+**9.1 Matching firmware and `fw.sig`.** The check passes and the board continues to Wi-Fi and MQTT (about 200 ms for the check):
+
+```
+SECURE BOOT: verifying application image...
+  running app at 0x010000, signature partition at 0x290000
+  image: 924448 bytes, version 1
+  verification took 215 ms
+SECURE BOOT: Firmware verified!
 ```
 
-## Trial 2 — Modified firmware and unchanged signature
+**9.2 Modified firmware, unchanged `fw.sig`.** Change anything in the sketch (for example a `Serial.println` text), recompile and upload from the IDE **without** re-signing. The board halts before initialising Wi-Fi:
 
-For the second trial, the sketch was modified, recompiled and uploaded to the same ESP32. The original `fw.sig` remained at `0x290000`. After reset, the sketch rejected the modified firmware. It reported a tag mismatch and halted before Wi-Fi initialization.
-
-```text
-21:16:01.940 -> [...]BOOT: verifying application image...
-21:16:09.379 ->   running app at 0x010000, signature partition at 0x290000
-21:16:09.556 ->   image: 924448 bytes, version 1
-21:16:09.588 ->   tag MISMATCH: image or fw.sig was modified
-21:16:09.621 ->   verification took 215 ms
-21:16:09.653 -> SECURE BOOT: Verification failed!
+```
+SECURE BOOT: verifying application image...
+  running app at 0x010000, signature partition at 0x290000
+  image: 924448 bytes, version 1
+  tag MISMATCH: image or fw.sig was modified
+SECURE BOOT: Verification failed!
 ```
 
-Both logs reported version `1` and an image length of 924,448 bytes because the sketch read those values from the unchanged `fw.sig` file. The HMAC calculation also covered the application bytes in flash. Changing those bytes produced a different tag, so only the original build reached the MQTT broker.
+To recover, re-sign the new binary and flash the new `fw.sig` (step 6.5).
+
+**9.3 Missing signature (optional).** Erase the signature sector, then reset: the board reports `no signature file found (bad magic)` and halts.
+
+```
+esptool --chip esp32 --port COM5 erase-region 0x290000 0x1000
+```
+
+Limitation (also discussed in the report): this is a software-level simulation. The verification code and its key are part of the application being verified, so an attacker who can replace the whole firmware could remove the check or extract the key. Hardware-backed secure boot (eFuse-held key digest, signed bootloader) is not enabled because it is irreversible.
+
+A recorded run of 9.1 and 9.2 is in [`result_secure_boot.md`](results_secure_boot.md).
